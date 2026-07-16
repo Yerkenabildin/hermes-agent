@@ -8466,6 +8466,19 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 if _cmd_def_inner.name == "version":
                     return await self._handle_version_command(event)
 
+            # /context — bare show and help are read-only inspections that are
+            # safe mid-run. Any mutating subcommand (set/workdir/skills/clear)
+            # rebuilds the next system prompt, so defer those to a turn boundary
+            # with the standard wait-or-/stop message.
+            if _cmd_def_inner and _cmd_def_inner.name == "context":
+                _ctx_arg = (event.get_command_args() or "").strip().lower()
+                if not _ctx_arg or _ctx_arg in {"help", "?", "-h", "--help"}:
+                    return await self._handle_context_command(event)
+                return (
+                    "⏳ Agent is running — `/context` edits can't run mid-turn. "
+                    "Wait for the current response or `/stop` first."
+                )
+
             # Catch-all: any other recognized slash command reached the
             # running-agent guard. Reject gracefully rather than falling
             # through to interrupt + discard. Without this, commands
@@ -8709,7 +8722,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         if canonical == "topic":
             return await self._handle_topic_command(event)
-        
+
+        if canonical == "context":
+            return await self._handle_context_command(event)
+
         if canonical == "help":
             return await self._handle_help_command(event)
 
@@ -12484,10 +12500,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
     async def _load_gateway_topic_context(
         self, source: SessionSource
     ) -> Optional[Dict[str, Any]]:
-        """Fetch compact persistent context row for Telegram group/forum topics."""
+        """Fetch compact persistent context row for any threaded Telegram source.
+
+        Applies to group/forum topics and user-created DM topics alike — any
+        Telegram source carrying both a chat_id and a thread_id. Non-threaded
+        DMs are excluded (they have no per-thread context to load).
+        """
         if source.platform != Platform.TELEGRAM:
-            return None
-        if source.chat_type not in {"group", "channel", "thread"}:
             return None
         if not source.chat_id or not source.thread_id:
             return None

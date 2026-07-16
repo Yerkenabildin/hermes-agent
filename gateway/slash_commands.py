@@ -2962,7 +2962,7 @@ class GatewaySlashCommandsMixin:
             source.platform == Platform.TELEGRAM
             and source.chat_type in {"group", "channel", "thread"}
         ):
-            return await self._handle_group_topic_context_command(event)
+            return await self._handle_group_topic_readonly(event)
         if source.platform != Platform.TELEGRAM or source.chat_type != "dm":
             return t("gateway.topic.not_telegram_dm")
         if not self._session_db:
@@ -3049,13 +3049,21 @@ class GatewaySlashCommandsMixin:
 
         return await self._telegram_topic_root_status_message(source)
 
-    async def _handle_group_topic_context_command(self, event: MessageEvent) -> str:
-        """Handle /topic metadata commands inside Telegram group/forum topics."""
+    async def _handle_group_topic_readonly(self, event: MessageEvent) -> str:
+        """Read-only /topic inside Telegram group/forum topics.
+
+        Editing persistent topic context moved to /context (which works for any
+        Telegram source carrying a thread_id, groups and DM topics alike). Bare
+        /topic still renders the stored context; mutating subcommands now point
+        the user at /context and write nothing.
+        """
+        from gateway.topic_context import render_topic_context_record
+
         source = event.source
         if source.platform != Platform.TELEGRAM:
             return t("gateway.topic.not_telegram_dm")
         if not source.thread_id:
-            return "Use /topic inside a Telegram group topic/thread to manage persistent topic context."
+            return "Use /topic inside a Telegram group topic/thread to see persistent topic context."
         if not self._session_db:
             from hermes_state import format_session_db_unavailable
             return format_session_db_unavailable(prefix=t("gateway.shared.session_db_unavailable_prefix"))
@@ -3071,41 +3079,105 @@ class GatewaySlashCommandsMixin:
         args = event.get_command_args().strip()
         lowered = args.lower()
 
+        # Any non-bare, non-help args are mutations that now live under
+        # /context. Point the user there and write nothing.
+        if args and lowered not in {"help", "?", "-h", "--help"}:
+            return (
+                "Editing topic context moved to /context.\n"
+                "Use /context set <title> :: <subtitle>, /context workdir <path>, "
+                "/context skills a, b, or /context clear in this topic."
+            )
+
         if lowered in {"help", "?", "-h", "--help"}:
             return (
-                "/topic — show persistent context for this Telegram group topic\n"
-                "/topic set <name> :: <purpose> — save this topic's durable label\n"
-                "/topic workdir <path>|show|clear — bind a working directory to this topic\n"
-                "/topic skills skill-a, skill-b — save topic-bound skill metadata\n\n"
-                "This compact topic context survives /new; the chat transcript does not."
+                "/topic — show persistent context for this Telegram topic (read-only).\n"
+                "Editing moved to /context — run /context help for set/workdir/skills/clear."
             )
+
+        ctx = await self._session_db.get_gateway_topic_context(
+            platform=source.platform.value,
+            chat_id=str(source.chat_id),
+            thread_id=str(source.thread_id),
+            profile=str(source.profile or "default"),
+        )
+        if not ctx:
+            return (
+                "No persistent topic context is set for this Telegram topic yet.\n\n"
+                "Use: /topic set <name> :: <purpose>"
+            )
+        return render_topic_context_record(ctx)
+
+    async def _handle_context_command(self, event: MessageEvent) -> str:
+        """Handle /context — persistent per-thread metadata for any Telegram source.
+
+        Applies to any Telegram source carrying both a chat_id and a thread_id,
+        i.e. group/forum topics and user-created DM topics alike. The stored row
+        (gateway_topic_contexts) survives /new; the chat transcript does not.
+        """
+        from gateway.topic_context import (
+            normalize_skills,
+            parse_title_subtitle,
+            render_topic_context_record,
+            resolve_workdir,
+        )
+
+        source = event.source
+        if source.platform != Platform.TELEGRAM:
+            return t("gateway.topic.not_telegram_dm")
+        if not source.chat_id or not source.thread_id:
+            return (
+                "Use /context inside a Telegram topic/thread. It needs a "
+                "topic/thread to attach persistent context to."
+            )
+        auth_fn = getattr(self, "_is_user_authorized", None)
+        if callable(auth_fn):
+            try:
+                if not auth_fn(source):
+                    return t("gateway.topic.unauthorized")
+            except Exception:
+                logger.debug("Context command auth check failed", exc_info=True)
+        if not self._session_db:
+            from hermes_state import format_session_db_unavailable
+            return format_session_db_unavailable(prefix=t("gateway.shared.session_db_unavailable_prefix"))
+
+        args = event.get_command_args().strip()
+        lowered = args.lower()
 
         platform = source.platform.value
         chat_id = str(source.chat_id)
         thread_id = str(source.thread_id)
         profile = str(source.profile or "default")
 
-        if lowered.startswith("set "):
-            payload = args[4:].strip()
+        def _evict() -> None:
+            self._evict_cached_agent(self._session_key_for_source(source))
+
+        if lowered in {"help", "?", "-h", "--help"}:
+            return (
+                "/context — show persistent context for this Telegram topic\n"
+                "/context set <title> :: <subtitle> — save a durable label + purpose\n"
+                "/context workdir <path>|show|clear — bind a working directory\n"
+                "/context skills skill-a, skill-b — save topic-bound skill metadata\n"
+                "/context clear — delete all stored context for this topic\n\n"
+                "This compact topic context survives /new; the chat transcript does not."
+            )
+
+        if lowered == "set" or lowered.startswith("set "):
+            payload = args[len("set"):].strip()
             if not payload:
-                return "Usage: /topic set <name> :: <purpose>"
-            if "::" in payload:
-                name, purpose = [part.strip() for part in payload.split("::", 1)]
-            else:
-                name, purpose = payload, ""
-            if not name and not purpose:
-                return "Usage: /topic set <name> :: <purpose>"
+                return "Usage: /context set <title> :: <subtitle>"
+            title, subtitle = parse_title_subtitle(payload)
+            if not title and not subtitle:
+                return "Usage: /context set <title> :: <subtitle>"
             ctx = await self._session_db.upsert_gateway_topic_context(
                 platform=platform,
                 chat_id=chat_id,
                 thread_id=thread_id,
                 profile=profile,
                 chat_name=source.chat_name,
-                topic_name=name or None,
-                purpose=purpose or None,
+                topic_name=title or None,
+                purpose=subtitle or None,
             )
-            session_key = self._session_key_for_source(source)
-            self._evict_cached_agent(session_key)
+            _evict()
             return (
                 "Topic context saved. It will survive /new in this topic.\n\n"
                 f"Topic: {ctx.get('topic_name') or '—'}\n"
@@ -3124,7 +3196,7 @@ class GatewaySlashCommandsMixin:
                 )
                 current = (ctx or {}).get("workdir")
                 if not current:
-                    return "No working directory is bound to this topic. Use: /topic workdir <absolute path>"
+                    return "No working directory is bound to this topic. Use: /context workdir <absolute path>"
                 exists = "" if Path(current).expanduser().is_dir() else " (⚠ missing on disk)"
                 return f"Topic workdir: {current}{exists}"
             if rest_lower == "clear":
@@ -3135,15 +3207,11 @@ class GatewaySlashCommandsMixin:
                     profile=profile,
                     workdir=None,
                 )
-                session_key = self._session_key_for_source(source)
-                self._evict_cached_agent(session_key)
+                _evict()
                 return "Topic workdir cleared. Tools run from the default directory again."
-            path = Path(rest).expanduser()
-            if not path.is_absolute():
-                return f"Workdir must be an absolute path (or start with ~). Got: {rest}"
-            if not path.is_dir():
-                return f"Directory does not exist: {path}"
-            resolved = str(path)
+            resolved, error = resolve_workdir(rest)
+            if error:
+                return error
             await self._session_db.set_gateway_topic_context_workdir(
                 platform=platform,
                 chat_id=chat_id,
@@ -3151,18 +3219,17 @@ class GatewaySlashCommandsMixin:
                 profile=profile,
                 workdir=resolved,
             )
-            session_key = self._session_key_for_source(source)
-            self._evict_cached_agent(session_key)
+            _evict()
             return (
                 f"Topic workdir set: {resolved}\n"
                 "Tools now run in this directory. Project rules (AGENTS.md) will load "
                 "into the prompt on the next /new."
             )
 
-        if lowered.startswith("skills "):
-            skills = [item.strip() for item in args[7:].split(",") if item.strip()]
+        if lowered == "skills" or lowered.startswith("skills "):
+            skills = normalize_skills(args[len("skills"):])
             if not skills:
-                return "Usage: /topic skills hermes-agent, obsidian"
+                return "Usage: /context skills hermes-agent, obsidian"
             ctx = await self._session_db.upsert_gateway_topic_context(
                 platform=platform,
                 chat_id=chat_id,
@@ -3171,12 +3238,23 @@ class GatewaySlashCommandsMixin:
                 chat_name=source.chat_name,
                 skills=skills,
             )
-            session_key = self._session_key_for_source(source)
-            self._evict_cached_agent(session_key)
+            _evict()
             return "Topic skills saved: " + ", ".join(ctx.get("skills") or [])
 
+        if lowered == "clear":
+            deleted = await self._session_db.delete_gateway_topic_context(
+                platform=platform,
+                chat_id=chat_id,
+                thread_id=thread_id,
+                profile=profile,
+            )
+            _evict()
+            if deleted:
+                return "Topic context cleared. The stored metadata for this topic was deleted."
+            return "No topic context to clear for this topic."
+
         if args:
-            return "Unknown /topic subcommand. Use /topic help."
+            return "Unknown /context subcommand. Use /context help."
 
         ctx = await self._session_db.get_gateway_topic_context(
             platform=platform,
@@ -3186,25 +3264,10 @@ class GatewaySlashCommandsMixin:
         )
         if not ctx:
             return (
-                "No persistent topic context is set for this Telegram topic yet.\n\n"
-                "Use: /topic set <name> :: <purpose>"
+                "No persistent topic context is set for this topic yet.\n\n"
+                "Use: /context set <title> :: <subtitle>"
             )
-        lines = ["Persistent topic context for this Telegram topic:"]
-        lines.append(f"Topic: {ctx.get('topic_name') or '—'}")
-        lines.append(f"Purpose: {ctx.get('purpose') or '—'}")
-        lines.append(f"Workdir: {ctx.get('workdir') or '—'}")
-        facts = ctx.get("facts") or []
-        if facts:
-            lines.append("Facts:")
-            lines.extend(f"- {fact}" for fact in facts)
-        open_loops = ctx.get("open_loops") or []
-        if open_loops:
-            lines.append("Open loops:")
-            lines.extend(f"- {loop}" for loop in open_loops)
-        skills = ctx.get("skills") or []
-        if skills:
-            lines.append("Skills: " + ", ".join(skills))
-        return "\n".join(lines)
+        return render_topic_context_record(ctx)
 
     async def _handle_title_command(self, event: MessageEvent) -> str:
         """Handle /title command — set or show the current session's title."""
