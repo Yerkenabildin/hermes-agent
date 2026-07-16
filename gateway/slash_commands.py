@@ -3103,7 +3103,7 @@ class GatewaySlashCommandsMixin:
         if not ctx:
             return (
                 "No persistent topic context is set for this Telegram topic yet.\n\n"
-                "Use: /topic set <name> :: <purpose>"
+                "Use: /context set <title> :: <subtitle>"
             )
         return render_topic_context_record(ctx)
 

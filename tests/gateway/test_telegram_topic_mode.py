@@ -311,7 +311,7 @@ async def test_topic_command_in_group_topic_shows_context_without_enabling_dm_to
     result = await runner._handle_message(_make_group_event("/topic", thread_id="555"))
 
     assert "No persistent topic context is set" in result
-    assert "Use: /topic set" in result
+    assert "Use: /context set" in result
     assert session_db.is_telegram_topic_mode_enabled(chat_id="-100123", user_id="208214988") is False
     runner._run_agent.assert_not_called()
 
