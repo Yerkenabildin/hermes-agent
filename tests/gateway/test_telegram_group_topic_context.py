@@ -23,6 +23,22 @@ def _telegram_group_topic_source(thread_id: str = "205") -> SessionSource:
     )
 
 
+def _telegram_dm_topic_source(thread_id: str | None = "17585") -> SessionSource:
+    """A Telegram DM that lives inside a user-created DM topic/thread.
+
+    chat_type is "dm" (not "group"), but the source still carries a thread_id,
+    which is what makes /context applicable.
+    """
+    return SessionSource(
+        platform=Platform.TELEGRAM,
+        chat_id="208214988",
+        chat_name="tester",
+        chat_type="dm",
+        user_id="208214988",
+        thread_id=thread_id,
+    )
+
+
 def _make_runner(session_db: SessionDB):
     runner = object.__new__(GatewayRunner)
     runner.config = GatewayConfig(
@@ -268,3 +284,181 @@ def test_topic_workdir_eager_loads_agents_md(tmp_path):
         assert "shadowed by AGENTS.md" not in prompt
 
     contextvars.copy_context().run(_check)
+
+
+# ──────────────────────────────────────────────────────────────────────
+# /context — the successor slash command. Works for ANY Telegram source
+# that carries a thread_id, including DM topics (chat_type="dm").
+# ──────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_context_set_persists_topic_name_and_purpose_in_dm_topic(tmp_path):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    runner = _make_runner(db)
+    source = _telegram_dm_topic_source()
+
+    result = await runner._handle_context_command(
+        MessageEvent(
+            text="/context set Балдырған :: Подготовка постов",
+            source=source,
+            message_id="m1",
+        )
+    )
+    assert "Балдырған" in result
+
+    ctx = db.get_gateway_topic_context(
+        platform="telegram", chat_id="208214988", thread_id="17585"
+    )
+    assert ctx is not None
+    assert ctx["topic_name"] == "Балдырған"
+    assert ctx["purpose"] == "Подготовка постов"
+
+
+@pytest.mark.asyncio
+async def test_bare_context_reads_record_back_in_dm_topic(tmp_path):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    runner = _make_runner(db)
+    source = _telegram_dm_topic_source()
+
+    await runner._handle_context_command(
+        MessageEvent(
+            text="/context set Балдырған :: Подготовка постов",
+            source=source,
+            message_id="m1",
+        )
+    )
+
+    show_result = await runner._handle_context_command(
+        MessageEvent(text="/context", source=source, message_id="m2")
+    )
+    assert "Балдырған" in show_result
+    assert "Подготовка постов" in show_result
+
+
+@pytest.mark.asyncio
+async def test_context_workdir_set_and_clear_in_dm_topic(tmp_path):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    runner = _make_runner(db)
+    source = _telegram_dm_topic_source()
+    workdir = tmp_path / "project"
+    workdir.mkdir()
+
+    set_result = await runner._handle_context_command(
+        MessageEvent(text=f"/context workdir {workdir}", source=source, message_id="m1")
+    )
+    assert str(workdir) in set_result
+
+    ctx = db.get_gateway_topic_context(
+        platform="telegram", chat_id="208214988", thread_id="17585"
+    )
+    assert ctx["workdir"] == str(workdir)
+
+    clear_result = await runner._handle_context_command(
+        MessageEvent(text="/context workdir clear", source=source, message_id="m2")
+    )
+    assert "cleared" in clear_result.lower()
+
+    ctx = db.get_gateway_topic_context(
+        platform="telegram", chat_id="208214988", thread_id="17585"
+    )
+    assert ctx["workdir"] is None
+
+
+@pytest.mark.asyncio
+async def test_context_workdir_rejects_relative_and_missing_in_dm_topic(tmp_path):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    runner = _make_runner(db)
+    source = _telegram_dm_topic_source()
+
+    rel = await runner._handle_context_command(
+        MessageEvent(text="/context workdir relative/path", source=source, message_id="m1")
+    )
+    assert "absolute" in rel.lower()
+
+    missing = await runner._handle_context_command(
+        MessageEvent(
+            text=f"/context workdir {tmp_path / 'does-not-exist'}",
+            source=source,
+            message_id="m2",
+        )
+    )
+    assert "does not exist" in missing.lower()
+
+    # Rejected attempts must not persist a row.
+    assert db.get_gateway_topic_context(
+        platform="telegram", chat_id="208214988", thread_id="17585"
+    ) is None
+
+
+@pytest.mark.asyncio
+async def test_context_skills_persist_in_dm_topic(tmp_path):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    runner = _make_runner(db)
+    source = _telegram_dm_topic_source()
+
+    result = await runner._handle_context_command(
+        MessageEvent(text="/context skills alpha, beta", source=source, message_id="m1")
+    )
+    assert "alpha" in result
+    assert "beta" in result
+
+    ctx = db.get_gateway_topic_context(
+        platform="telegram", chat_id="208214988", thread_id="17585"
+    )
+    assert ctx["skills"] == ["alpha", "beta"]
+
+
+@pytest.mark.asyncio
+async def test_context_clear_deletes_row_entirely_in_dm_topic(tmp_path):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    runner = _make_runner(db)
+    source = _telegram_dm_topic_source()
+
+    await runner._handle_context_command(
+        MessageEvent(
+            text="/context set Балдырған :: Подготовка постов",
+            source=source,
+            message_id="m1",
+        )
+    )
+    assert db.get_gateway_topic_context(
+        platform="telegram", chat_id="208214988", thread_id="17585"
+    ) is not None
+
+    clear_result = await runner._handle_context_command(
+        MessageEvent(text="/context clear", source=source, message_id="m2")
+    )
+    assert "clear" in clear_result.lower()
+
+    # The whole row is gone, not just blanked fields.
+    assert db.get_gateway_topic_context(
+        platform="telegram", chat_id="208214988", thread_id="17585"
+    ) is None
+
+
+@pytest.mark.asyncio
+async def test_context_without_thread_id_warns_and_writes_nothing(tmp_path):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    runner = _make_runner(db)
+    source = _telegram_dm_topic_source(thread_id=None)
+
+    result = await runner._handle_context_command(
+        MessageEvent(
+            text="/context set Балдырған :: Подготовка постов",
+            source=source,
+            message_id="m1",
+        )
+    )
+    # Clear guidance that /context needs a topic/thread.
+    assert "topic" in result.lower() or "thread" in result.lower()
+
+    # No row was written for this chat.
+    table_exists = db._conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='gateway_topic_contexts'"
+    ).fetchall()
+    if table_exists:
+        count = db._conn.execute(
+            "SELECT COUNT(*) FROM gateway_topic_contexts"
+        ).fetchone()[0]
+        assert count == 0
