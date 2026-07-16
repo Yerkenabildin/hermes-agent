@@ -16859,6 +16859,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 # (send_exec_approval) and plain-text fallback paths below use
                 # the redacted value.
                 cmd = _redact_approval_command(cmd)
+                from tools.approval import build_approval_brief
+
+                brief = build_approval_brief(cmd, desc)
 
                 # Prefer button-based approval when the adapter supports it.
                 # Check the *class* for the method, not the instance — avoids
@@ -16896,11 +16899,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 # can actually type (`!approve`) — typed "/" is blocked in
                 # Slack threads and reserved by Matrix clients.
                 _p = getattr(_status_adapter, "typed_command_prefix", "/")
-                cmd_preview = cmd[:200] + "..." if len(cmd) > 200 else cmd
+                cmd_preview = cmd[:240] + "..." if len(cmd) > 240 else cmd
+                risk_text = brief.get("risk", "review").upper()
+                target_line = f"**Target / scope:** {brief['target']}\n" if brief.get("target") else ""
                 msg = (
-                    f"⚠️ **Dangerous command requires approval:**\n"
-                    f"```\n{cmd_preview}\n```\n"
-                    f"Reason: {desc}\n\n"
+                    f"⚠️ **Approval needed for a risky command**\n\n"
+                    f"**What it will do:** {brief['action']}\n"
+                    f"{target_line}"
+                    f"**Risk:** {risk_text}\n"
+                    f"**Why Hermes stopped:** {brief['reason']}\n\n"
+                    f"**Raw command**\n```\n{cmd_preview}\n```\n\n"
                     f"Reply `{_p}approve` to execute, `{_p}approve session` to approve this pattern "
                     f"for the session, `{_p}approve always` to approve permanently, or `{_p}deny` to cancel."
                 )

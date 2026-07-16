@@ -101,6 +101,8 @@ class TestTelegramExecApproval:
         adapter._bot.send_message.assert_called_once()
         kwargs = adapter._bot.send_message.call_args[1]
         assert kwargs["chat_id"] == 12345
+        assert "Approval needed for a risky command" in kwargs["text"]
+        assert "What it will do" in kwargs["text"]
         assert "rm -rf /important" in kwargs["text"]
         assert "dangerous deletion" in kwargs["text"]
         assert kwargs["reply_markup"] is not None  # InlineKeyboardMarkup

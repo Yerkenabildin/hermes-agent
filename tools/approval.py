@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import unicodedata
+from urllib.parse import urlparse
 from typing import Optional
 from hermes_cli.config import cfg_get
 
@@ -25,6 +26,119 @@ from tools.interrupt import is_interrupted
 from utils import env_var_enabled, is_truthy_value
 
 logger = logging.getLogger(__name__)
+
+
+def _first_nonempty(*values: str) -> str:
+    for value in values:
+        text = str(value or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def _summarize_approval_action(command: str, description: str) -> str:
+    """Return a short human-readable summary of what the command does."""
+    cmd = " ".join(str(command or "").split())
+    desc = str(description or "")
+    lower = cmd.lower()
+    desc_lower = desc.lower()
+
+    if re.search(r"\brm\b", lower) or "recursive delete" in desc_lower:
+        return "Delete files or directories"
+    if re.search(r"\bdd\b", lower):
+        return "Copy raw disk or file data"
+    if re.search(r"\bcp\b|\bmv\b", lower):
+        return "Copy or move files"
+    if re.search(r"\bchmod\b|\bchown\b", lower):
+        return "Change file permissions or ownership"
+    if re.search(r"\b(systemctl|service)\b", lower):
+        return "Change system service state"
+    if re.search(r"\b(reboot|shutdown|halt|poweroff)\b", lower):
+        return "Change machine power state"
+    if re.search(r"\b(apt|apt-get|yum|dnf|pacman|brew)\b", lower):
+        return "Install, remove, or update system packages"
+    if re.search(r"\b(pip|uv|npm|pnpm|yarn)\b", lower):
+        return "Install, remove, or update project dependencies"
+    if re.search(r"\b(curl|wget)\b", lower) and re.search(r"\|\s*(sh|bash)|bash\s+-c|sh\s+-c", lower):
+        return "Download and execute remote content"
+    if re.search(r"\b(curl|wget)\b", lower):
+        return "Download remote content"
+    if re.search(r"\b(python|python3|bash|sh|node|perl|ruby)\b\s+(-c|-e)", lower):
+        return "Run embedded script text"
+    if re.search(r"\b(docker|docker-compose|kubectl)\b", lower):
+        return "Change container or cluster state"
+    if re.search(r"\bssh\b|\bscp\b|\brsync\b", lower):
+        return "Change or access a remote system"
+    if re.search(r"\bgit\b", lower):
+        return "Change git working tree or history"
+    if "tirith" in desc_lower or "security scan" in desc_lower:
+        return "Run a command flagged by the security scanner"
+    return "Run a shell command with side effects"
+
+
+def _extract_approval_target(command: str) -> str:
+    """Best-effort target/scope extraction for approval prompts."""
+    cmd = str(command or "")
+
+    url_match = re.search(r"https?://[^\s'\"]+", cmd)
+    if url_match:
+        url = url_match.group(0)
+        parsed = urlparse(url)
+        return parsed.netloc or url
+
+    svc_match = re.search(r"\b(?:systemctl|service)\s+(?:start|stop|restart|reload|enable|disable|mask|unmask|status)\s+([^\s'\"]+)", cmd)
+    if svc_match:
+        return svc_match.group(1)
+
+    paths = re.findall(r"(?:~|/)[^\s'\"]+", cmd)
+    if paths:
+        preview = paths[:2]
+        suffix = "" if len(paths) <= 2 else f" (+{len(paths) - 2} more)"
+        return ", ".join(preview) + suffix
+
+    return ""
+
+
+def _approval_risk_label(command: str, description: str) -> str:
+    """Return a simple user-facing risk label."""
+    cmd = " ".join(str(command or "").split()).lower()
+    desc = str(description or "").lower()
+
+    high_markers = (
+        "recursive delete",
+        "destructive",
+        "wildcard",
+        "credential",
+        "security scan",
+        "critical",
+        "sudo",
+        "rm -rf",
+        "mkfs",
+        "dd if=",
+        "reboot",
+        "shutdown",
+    )
+    if any(marker in desc or marker in cmd for marker in high_markers):
+        return "high"
+    if re.search(r"\b(curl|wget|ssh|scp|rsync|docker|kubectl|python\s+-c|bash\s+-c|sh\s+-c)\b", cmd):
+        return "medium"
+    return "review"
+
+
+def build_approval_brief(command: str, description: str) -> dict[str, str]:
+    """Build a compact human-readable summary for approval UIs.
+
+    Returns stable keys that different surfaces (CLI, gateway, Telegram,
+    WhatsApp, etc.) can format however they like without reimplementing the
+    command heuristics.
+    """
+    reason = _first_nonempty(description, "dangerous command")
+    return {
+        "action": _summarize_approval_action(command, reason),
+        "target": _extract_approval_target(command),
+        "risk": _approval_risk_label(command, reason),
+        "reason": reason,
+    }
 
 # Freeze YOLO mode at module import time. Reading os.environ on every call
 # would allow any skill running inside the process to set this variable and

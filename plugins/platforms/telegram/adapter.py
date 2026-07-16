@@ -3916,11 +3916,21 @@ class TelegramAdapter(BasePlatformAdapter):
             return SendResult(success=False, error="Not connected")
 
         try:
-            cmd_preview = command[:3800] + "..." if len(command) > 3800 else command
+            from tools.approval import build_approval_brief
+
+            brief = build_approval_brief(command, description)
+            cmd_preview = command[:2600] + "..." if len(command) > 2600 else command
+            target_html = (
+                f"<b>Target / scope:</b> {_html.escape(brief['target'])}\n"
+                if brief.get("target") else ""
+            )
             text = (
-                f"⚠️ <b>Command Approval Required</b>\n\n"
-                f"<pre>{_html.escape(cmd_preview)}</pre>\n\n"
-                f"Reason: {_html.escape(description)}"
+                f"⚠️ <b>Approval needed for a risky command</b>\n\n"
+                f"<b>What it will do:</b> {_html.escape(brief['action'])}\n"
+                f"{target_html}"
+                f"<b>Risk:</b> {_html.escape(brief['risk'].upper())}\n"
+                f"<b>Why Hermes stopped:</b> {_html.escape(brief['reason'])}\n\n"
+                f"<b>Raw command</b>\n<pre>{_html.escape(cmd_preview)}</pre>"
             )
 
             # Resolve thread context for thread replies
