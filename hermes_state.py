@@ -5082,6 +5082,40 @@ class SessionDB:
             raise RuntimeError("failed to set gateway topic context workdir")
         return ctx
 
+    def delete_gateway_topic_context(
+        self,
+        *,
+        platform: str,
+        chat_id: str,
+        thread_id: str,
+        profile: str = "default",
+    ) -> bool:
+        """Delete the persistent context row for one gateway topic/thread.
+
+        Returns True if a matching row existed and was deleted, False otherwise.
+        Only the row matching the exact (platform, chat_id, thread_id, profile)
+        tuple is removed — other profiles for the same thread are untouched.
+        """
+        if not platform or not chat_id or not thread_id:
+            return False
+        self.apply_gateway_topic_context_migration()
+        platform = str(platform)
+        chat_id = str(chat_id)
+        thread_id = str(thread_id)
+        profile = str(profile or "default")
+
+        def _do(conn):
+            cur = conn.execute(
+                """
+                DELETE FROM gateway_topic_contexts
+                WHERE platform = ? AND chat_id = ? AND thread_id = ? AND profile = ?
+                """,
+                (platform, chat_id, thread_id, profile),
+            )
+            return cur.rowcount
+
+        return self._execute_write(_do) > 0
+
     def apply_telegram_topic_migration(self) -> None:
         """Create Telegram DM topic-mode tables on explicit /topic opt-in.
 

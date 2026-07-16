@@ -16,7 +16,7 @@ def test_format_topic_context_prompt_renders_compact_metadata():
         }
     )
 
-    assert "Telegram group topic context" in prompt
+    assert "Telegram topic context" in prompt
     assert "not chat history" in prompt
     assert "Group: Sana" in prompt
     assert "Topic: Hermes docs patch" in prompt

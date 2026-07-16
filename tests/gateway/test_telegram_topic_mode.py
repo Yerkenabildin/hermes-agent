@@ -311,7 +311,7 @@ async def test_topic_command_in_group_topic_shows_context_without_enabling_dm_to
     result = await runner._handle_message(_make_group_event("/topic", thread_id="555"))
 
     assert "No persistent topic context is set" in result
-    assert "Use: /topic set" in result
+    assert "Use: /context set" in result
     assert session_db.is_telegram_topic_mode_enabled(chat_id="-100123", user_id="208214988") is False
     runner._run_agent.assert_not_called()
 
@@ -1442,3 +1442,80 @@ def test_session_split_restores_source_thread_id_from_binding(tmp_path):
     meta = GatewayRunner._thread_metadata_for_source(runner, source)
     assert meta is not None
     assert meta["thread_id"] == "17585"
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Regression: group /topic mutating subcommands now point users to
+# /context and stop writing gateway_topic_contexts directly. Bare group
+# /topic keeps showing the stored context. These *_points_to_context_*
+# tests fail today (current code still writes and never mentions
+# /context) and go green once the /context migration lands.
+# ──────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_group_topic_set_points_to_context_and_does_not_write(tmp_path):
+    session_db = SessionDB(db_path=tmp_path / "state.db")
+    runner = _make_runner(session_db=session_db)
+
+    result = await runner._handle_topic_command(
+        _make_group_event("/topic set Hermes docs :: Keep context", thread_id="555")
+    )
+
+    assert "/context" in result
+    assert session_db.get_gateway_topic_context(
+        platform="telegram", chat_id="-100123", thread_id="555"
+    ) is None
+
+
+@pytest.mark.asyncio
+async def test_group_topic_workdir_points_to_context_and_does_not_write(tmp_path):
+    session_db = SessionDB(db_path=tmp_path / "state.db")
+    runner = _make_runner(session_db=session_db)
+    workdir = tmp_path / "proj"
+    workdir.mkdir()
+
+    result = await runner._handle_topic_command(
+        _make_group_event(f"/topic workdir {workdir}", thread_id="555")
+    )
+
+    assert "/context" in result
+    assert session_db.get_gateway_topic_context(
+        platform="telegram", chat_id="-100123", thread_id="555"
+    ) is None
+
+
+@pytest.mark.asyncio
+async def test_group_topic_skills_points_to_context_and_does_not_write(tmp_path):
+    session_db = SessionDB(db_path=tmp_path / "state.db")
+    runner = _make_runner(session_db=session_db)
+
+    result = await runner._handle_topic_command(
+        _make_group_event("/topic skills alpha", thread_id="555")
+    )
+
+    assert "/context" in result
+    assert session_db.get_gateway_topic_context(
+        platform="telegram", chat_id="-100123", thread_id="555"
+    ) is None
+
+
+@pytest.mark.asyncio
+async def test_group_topic_bare_still_shows_stored_context(tmp_path):
+    """Pins current behavior: bare group /topic keeps rendering stored context."""
+    session_db = SessionDB(db_path=tmp_path / "state.db")
+    session_db.upsert_gateway_topic_context(
+        platform="telegram",
+        chat_id="-100123",
+        thread_id="555",
+        topic_name="Hermes docs patch",
+        purpose="Keep topic context after /new.",
+    )
+    runner = _make_runner(session_db=session_db)
+
+    result = await runner._handle_topic_command(
+        _make_group_event("/topic", thread_id="555")
+    )
+
+    assert "Hermes docs patch" in result
+    assert "Keep topic context after /new." in result
