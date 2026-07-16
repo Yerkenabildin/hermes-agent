@@ -66,7 +66,7 @@ def test_session_context_prompt_includes_persistent_topic_context():
         home_channels={},
         shared_multi_user_session=True,
         topic_context_prompt=(
-            "Telegram group topic context (persistent, compact metadata; not chat history):\n"
+            "Telegram topic context (persistent, compact metadata; not chat history):\n"
             "Topic: Hermes docs patch\n"
             "Purpose: Keep topic context after /new."
         ),
@@ -75,7 +75,7 @@ def test_session_context_prompt_includes_persistent_topic_context():
     prompt = build_session_context_prompt(context)
 
     assert "## Current Session Context" in prompt
-    assert "Telegram group topic context" in prompt
+    assert "Telegram topic context" in prompt
     assert "Topic: Hermes docs patch" in prompt
     assert "Purpose: Keep topic context after /new." in prompt
 
