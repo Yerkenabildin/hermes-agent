@@ -1,6 +1,13 @@
 import json
 
 from hermes_state import SessionDB
+from gateway.session_context import (
+    _VAR_MAP,
+    _UNSET,
+    set_session_vars,
+    clear_session_vars,
+    get_session_env,
+)
 
 
 def test_gateway_topic_context_upsert_and_fetch_is_thread_scoped(tmp_path):
@@ -191,3 +198,156 @@ def test_gateway_topic_context_handles_corrupt_json_as_empty_lists(tmp_path):
     assert ctx["facts"] == []
     assert ctx["open_loops"] == ["loop"]
     assert ctx["skills"] == []
+
+
+def test_delete_gateway_topic_context_removes_existing_row(tmp_path):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    db.upsert_gateway_topic_context(
+        platform="telegram",
+        chat_id="-1001",
+        thread_id="205",
+        topic_name="Notes",
+    )
+
+    assert db.delete_gateway_topic_context(
+        platform="telegram",
+        chat_id="-1001",
+        thread_id="205",
+    ) is True
+
+    assert db.get_gateway_topic_context(
+        platform="telegram",
+        chat_id="-1001",
+        thread_id="205",
+    ) is None
+
+
+def test_delete_gateway_topic_context_missing_row_returns_false(tmp_path):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    db.apply_gateway_topic_context_migration()
+
+    assert db.delete_gateway_topic_context(
+        platform="telegram",
+        chat_id="-1001",
+        thread_id="does-not-exist",
+    ) is False
+
+
+def test_delete_gateway_topic_context_is_profile_scoped(tmp_path):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    db.upsert_gateway_topic_context(
+        platform="telegram",
+        chat_id="-1001",
+        thread_id="205",
+        profile="default",
+        topic_name="Default profile",
+    )
+    db.upsert_gateway_topic_context(
+        platform="telegram",
+        chat_id="-1001",
+        thread_id="205",
+        profile="work",
+        topic_name="Work profile",
+    )
+
+    assert db.delete_gateway_topic_context(
+        platform="telegram",
+        chat_id="-1001",
+        thread_id="205",
+        profile="default",
+    ) is True
+
+    # Only the matching (platform, chat_id, thread_id, profile) tuple is removed.
+    assert db.get_gateway_topic_context(
+        platform="telegram",
+        chat_id="-1001",
+        thread_id="205",
+        profile="default",
+    ) is None
+    surviving = db.get_gateway_topic_context(
+        platform="telegram",
+        chat_id="-1001",
+        thread_id="205",
+        profile="work",
+    )
+    assert surviving is not None
+    assert surviving["topic_name"] == "Work profile"
+
+
+def test_upsert_clear_semantics_empty_list_clears_none_preserves(tmp_path):
+    """Pin the COALESCE upsert semantics for list fields.
+
+    skills=[] writes an empty list (clears), while skills=None preserves the
+    existing value. This asymmetry comes from _encode_gateway_topic_context_list:
+    [] encodes to the JSON string "[]" (a non-NULL value COALESCE keeps), None
+    encodes to None (NULL, so COALESCE falls back to the stored column).
+    """
+    db = SessionDB(db_path=tmp_path / "state.db")
+    db.upsert_gateway_topic_context(
+        platform="telegram",
+        chat_id="-1001",
+        thread_id="205",
+        facts=["keep me"],
+        open_loops=["loop"],
+        skills=["hermes-agent"],
+    )
+
+    # skills=None preserves; open_loops=[] clears to empty; facts omitted preserves.
+    updated = db.upsert_gateway_topic_context(
+        platform="telegram",
+        chat_id="-1001",
+        thread_id="205",
+        skills=None,
+        open_loops=[],
+    )
+    assert updated["skills"] == ["hermes-agent"]  # None preserved
+    assert updated["open_loops"] == []            # [] cleared
+    assert updated["facts"] == ["keep me"]        # omitted (None) preserved
+
+
+def test_upsert_clear_semantics_purpose_empty_string_preserves(tmp_path):
+    """purpose="" and purpose=None both preserve the stored value.
+
+    _clean_gateway_topic_context_field("") strips to a falsy string and returns
+    None, so an empty string is indistinguishable from None at the SQL layer —
+    COALESCE keeps the existing purpose. There is no way to clear purpose to
+    NULL through upsert (mirrors the workdir setter's rationale).
+    """
+    db = SessionDB(db_path=tmp_path / "state.db")
+    db.upsert_gateway_topic_context(
+        platform="telegram",
+        chat_id="-1001",
+        thread_id="205",
+        purpose="Original purpose",
+    )
+
+    via_empty = db.upsert_gateway_topic_context(
+        platform="telegram",
+        chat_id="-1001",
+        thread_id="205",
+        purpose="",
+    )
+    assert via_empty["purpose"] == "Original purpose"
+
+    via_none = db.upsert_gateway_topic_context(
+        platform="telegram",
+        chat_id="-1001",
+        thread_id="205",
+        purpose=None,
+    )
+    assert via_none["purpose"] == "Original purpose"
+
+
+def test_session_profile_contextvar_binds_and_clears():
+    """HERMES_SESSION_PROFILE is wired through the session contextvar plumbing."""
+    assert "HERMES_SESSION_PROFILE" in _VAR_MAP
+
+    tokens = set_session_vars(platform="telegram", profile="work")
+    try:
+        assert get_session_env("HERMES_SESSION_PROFILE") == "work"
+    finally:
+        clear_session_vars(tokens)
+    assert get_session_env("HERMES_SESSION_PROFILE") == ""
+    # Reset to the "never set" sentinel so this shared-thread contextvar does
+    # not leak an explicit "" into other tests.
+    _VAR_MAP["HERMES_SESSION_PROFILE"].set(_UNSET)
