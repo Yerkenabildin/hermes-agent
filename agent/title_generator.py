@@ -20,14 +20,14 @@ FailureCallback = Callable[[str, BaseException], None]
 TitleCallback = Callable[[str], None]
 
 _TITLE_PROMPT = (
-    "Generate a short, descriptive title (3-7 words) for a conversation that starts with the "
+    "Generate a short, descriptive title (1-2 words) for a conversation that starts with the "
     "following exchange. The title should capture the main topic or intent. "
     "Write the title in the same language the user is writing in. "
     "Return ONLY the title text, nothing else. No quotes, no punctuation at the end, no prefixes."
 )
 
 _TITLE_PROMPT_PINNED_LANGUAGE = (
-    "Generate a short, descriptive title (3-7 words) for a conversation that starts with the "
+    "Generate a short, descriptive title (1-2 words) for a conversation that starts with the "
     "following exchange. The title should capture the main topic or intent. "
     "Write the title in {language}. "
     "Return ONLY the title text, nothing else. No quotes, no punctuation at the end, no prefixes."
@@ -92,6 +92,8 @@ def generate_title(
         title = title.strip('"\'')
         if title.lower().startswith("title:"):
             title = title[6:].strip()
+        # Keep Telegram topic names compact even if the model ignores the prompt.
+        title = " ".join(title.split()[:2])
         # Enforce reasonable length
         if len(title) > 80:
             title = title[:77] + "..."

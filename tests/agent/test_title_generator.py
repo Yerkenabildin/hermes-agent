@@ -21,7 +21,7 @@ class TestGenerateTitle:
 
         with patch("agent.title_generator.call_llm", return_value=mock_response):
             title = generate_title("help me fix this import", "Sure, let me check...")
-            assert title == "Debugging Python Import Errors"
+            assert title == "Debugging Python"
 
     def test_default_prompt_matches_user_language(self):
         mock_response = MagicMock()
@@ -66,7 +66,7 @@ class TestGenerateTitle:
 
         with patch("agent.title_generator.call_llm", return_value=mock_response):
             title = generate_title("how do I set up docker", "First install...")
-            assert title == "Setting Up Docker Environment"
+            assert title == "Setting Up"
 
     def test_strips_title_prefix(self):
         mock_response = MagicMock()
@@ -75,7 +75,16 @@ class TestGenerateTitle:
 
         with patch("agent.title_generator.call_llm", return_value=mock_response):
             title = generate_title("my pod keeps crashing", "Let me look...")
-            assert title == "Kubernetes Pod Debugging"
+            assert title == "Kubernetes Pod"
+
+    def test_limits_title_to_two_words(self):
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message.content = "Настройка названий тем"
+
+        with patch("agent.title_generator.call_llm", return_value=mock_response):
+            title = generate_title("включи автоназвание", "готово")
+            assert title == "Настройка названий"
 
     def test_truncates_long_titles(self):
         mock_response = MagicMock()
