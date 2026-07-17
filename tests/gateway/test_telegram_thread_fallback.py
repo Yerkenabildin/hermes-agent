@@ -710,6 +710,44 @@ async def test_send_uses_metadata_reply_fallback_for_streaming_dm_topics():
 
 
 @pytest.mark.asyncio
+async def test_send_dm_topic_thread_not_found_replies_without_topic():
+    """A stale DM topic should fall back to the same reply anchor in the root DM."""
+    adapter = _make_adapter()
+    call_log = []
+
+    async def mock_send_message(**kwargs):
+        call_log.append(dict(kwargs))
+        if kwargs.get("message_thread_id") is not None:
+            raise FakeBadRequest("Message thread not found")
+        return SimpleNamespace(message_id=779)
+
+    adapter._bot = SimpleNamespace(send_message=mock_send_message)
+
+    result = await adapter.send(
+        chat_id="123",
+        content="fallback text",
+        metadata={
+            "thread_id": "20197",
+            "telegram_dm_topic_reply_fallback": True,
+            "telegram_reply_to_message_id": "462",
+        },
+    )
+
+    assert result.success is True
+    assert result.message_id == "779"
+    assert result.raw_response["thread_fallback"] is True
+    assert len(call_log) == 2
+    assert call_log[0]["chat_id"] == 123
+    assert call_log[0]["text"] == "fallback text"
+    assert call_log[0]["reply_to_message_id"] == 462
+    assert call_log[0]["message_thread_id"] == 20197
+    assert call_log[1]["chat_id"] == 123
+    assert call_log[1]["text"] == "fallback text"
+    assert call_log[1]["reply_to_message_id"] == 462
+    assert call_log[1]["message_thread_id"] is None
+
+
+@pytest.mark.asyncio
 async def test_send_reply_fallback_applies_to_every_chunk_for_dm_topics():
     """Long Telegram DM-topic fallback sends must anchor every chunk."""
     adapter = _make_adapter()

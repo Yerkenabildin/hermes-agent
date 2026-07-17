@@ -3099,12 +3099,25 @@ class TelegramAdapter(BasePlatformAdapter):
                         # specific cases instead of blindly retrying.
                         if _BadReq and isinstance(send_err, _BadReq):
                             if self._is_thread_not_found_error(send_err) and effective_thread_id is not None:
-                                if private_dm_topic_send or (metadata and metadata.get("telegram_dm_topic_created_for_send")):
+                                if metadata and metadata.get("telegram_dm_topic_created_for_send"):
                                     return SendResult(
                                         success=False,
                                         error=str(send_err),
                                         retryable=False,
                                     )
+                                if private_dm_topic_send:
+                                    # The private topic is stale, but Telegram still accepts
+                                    # a reply to the triggering message in the root DM. Keep
+                                    # the reply anchor and drop only the topic route so the
+                                    # user receives the response instead of losing it.
+                                    logger.warning(
+                                        "[%s] DM thread %s not found, replying without message_thread_id",
+                                        self.name, effective_thread_id,
+                                    )
+                                    used_thread_fallback = True
+                                    effective_thread_id = None
+                                    thread_kwargs = {"message_thread_id": None}
+                                    continue
                                 # Telegram has been observed to return a
                                 # one-off "thread not found" that recovers on
                                 # an immediate retry (transient flake — see
