@@ -18,6 +18,7 @@ The three handlers (``cmd_context_show`` / ``cmd_context_set`` /
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -48,6 +49,71 @@ def _identity(args: Any) -> Dict[str, str]:
 
 def _print_json(payload: Any) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def _emoji_key(value: str) -> str:
+    """Normalize optional variation selectors for emoji matching."""
+    return str(value or "").replace("\ufe0f", "").strip()
+
+
+async def _edit_telegram_topic(
+    *,
+    chat_id: str,
+    thread_id: str,
+    title: str,
+    emoji: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Apply a context title/icon to the visible Telegram forum topic."""
+    from hermes_cli.gateway import get_env_value
+
+    token = get_env_value("TELEGRAM_BOT_TOKEN") or ""
+    if not token.strip():
+        raise RuntimeError("TELEGRAM_BOT_TOKEN is not configured")
+
+    try:
+        from telegram import Bot
+    except ImportError as exc:
+        raise RuntimeError("Telegram support is not installed") from exc
+
+    icon_custom_emoji_id: Optional[str] = None
+    async with Bot(token=token) as bot:
+        if emoji:
+            wanted = _emoji_key(emoji)
+            stickers = await bot.get_forum_topic_icon_stickers()
+            for sticker in stickers:
+                if _emoji_key(getattr(sticker, "emoji", "")) == wanted:
+                    icon_custom_emoji_id = str(sticker.custom_emoji_id)
+                    break
+            if icon_custom_emoji_id is None:
+                allowed = ", ".join(
+                    dict.fromkeys(
+                        str(getattr(sticker, "emoji", "")) for sticker in stickers
+                    )
+                )
+                raise ValueError(
+                    f"Telegram does not allow {emoji!r} as a topic icon. "
+                    f"Allowed icons: {allowed}"
+                )
+
+        result = await bot.edit_forum_topic(
+            chat_id=int(chat_id),
+            message_thread_id=int(thread_id),
+            name=title,
+            icon_custom_emoji_id=icon_custom_emoji_id,
+        )
+    if result is not True:
+        raise RuntimeError("Telegram editForumTopic did not return true")
+    return {
+        "synced": True,
+        "title": title,
+        "emoji": emoji,
+        "icon_custom_emoji_id": icon_custom_emoji_id,
+    }
+
+
+def _sync_telegram_topic(**kwargs: Any) -> Dict[str, Any]:
+    """Synchronous CLI wrapper around Telegram's async Bot API."""
+    return asyncio.run(_edit_telegram_topic(**kwargs))
 
 
 # ---------------------------------------------------------------------------
@@ -144,6 +210,10 @@ def cmd_context_set(args: Any) -> None:
     clear_workdir = bool(getattr(args, "clear_workdir", False))
     skills_raw = getattr(args, "skills", None)
     clear_skills = bool(getattr(args, "clear_skills", False))
+    sync_telegram = bool(getattr(args, "sync_telegram", False))
+    emoji = getattr(args, "emoji", None)
+    if emoji is not None:
+        sync_telegram = True
 
     # Require at least one mutating flag; a bare ``set`` is a usage error.
     if not any(
@@ -154,11 +224,13 @@ def cmd_context_set(args: Any) -> None:
             clear_workdir,
             skills_raw is not None,
             clear_skills,
+            sync_telegram,
         ]
     ):
         print(
             "Nothing to set. Provide at least one of --title, --subtitle, "
-            "--workdir/--clear-workdir, or --skills/--clear-skills."
+            "--workdir/--clear-workdir, --skills/--clear-skills, "
+            "or --sync-telegram/--emoji."
         )
         sys.exit(1)
 
@@ -194,6 +266,10 @@ def cmd_context_set(args: Any) -> None:
             sys.exit(1)
         workdir = resolved
 
+    if sync_telegram and ident["platform"].lower() != "telegram":
+        print("--sync-telegram and --emoji are only valid for platform telegram.")
+        sys.exit(1)
+
     row = _save_context(
         ident=ident,
         topic_name=topic_name,
@@ -203,13 +279,36 @@ def cmd_context_set(args: Any) -> None:
         workdir=workdir,
     )
 
+    telegram_result: Optional[Dict[str, Any]] = None
+    if sync_telegram:
+        effective_title = str(row.get("topic_name") or "").strip()
+        if not effective_title:
+            print("Telegram sync needs --title or an existing stored topic title.")
+            sys.exit(1)
+        try:
+            telegram_result = _sync_telegram_topic(
+                chat_id=ident["chat_id"],
+                thread_id=ident["thread_id"],
+                title=effective_title,
+                emoji=emoji,
+            )
+        except Exception as exc:
+            print(f"Stored context, but Telegram topic sync failed: {exc}")
+            sys.exit(1)
+
     if as_json:
-        _print_json(row)
+        payload = dict(row)
+        if telegram_result is not None:
+            payload["telegram_sync"] = telegram_result
+        _print_json(payload)
         return
 
     from gateway.topic_context import render_topic_context_record
 
     print(render_topic_context_record(row))
+    if telegram_result is not None:
+        icon = f" {telegram_result['emoji']}" if telegram_result.get("emoji") else ""
+        print(f"Telegram topic synced:{icon} {telegram_result['title']}")
 
 
 # ---------------------------------------------------------------------------

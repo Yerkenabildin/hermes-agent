@@ -55,6 +55,18 @@ def build_context_parser(subparsers, *, cmd_context: Callable) -> None:
     _add_identity_args(set_parser)
     set_parser.add_argument("--title", help="Topic title (topic_name)")
     set_parser.add_argument("--subtitle", help="Topic purpose (subtitle)")
+    set_parser.add_argument(
+        "--sync-telegram",
+        action="store_true",
+        help="Also apply the effective title to the visible Telegram topic",
+    )
+    set_parser.add_argument(
+        "--emoji",
+        help=(
+            "Telegram topic icon emoji (for example 🏠). Implies "
+            "--sync-telegram and must be one of Telegram's allowed topic icons"
+        ),
+    )
     # --skills and --clear-skills are mutually exclusive; likewise workdir.
     skills_group = set_parser.add_mutually_exclusive_group()
     skills_group.add_argument(

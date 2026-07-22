@@ -38,6 +38,8 @@ def _args(**kwargs):
         "clear_skills": False,
         "workdir": None,
         "clear_workdir": False,
+        "sync_telegram": False,
+        "emoji": None,
         "context_command": None,
     }
     base.update(kwargs)
@@ -131,6 +133,57 @@ def test_set_missing_workdir_dir_exits(_isolated_hermes_home, tmp_path):
 def test_set_skills_and_clear_skills_conflict_exits(_isolated_hermes_home):
     with pytest.raises(SystemExit):
         cmd_context_set(_args(skills="a", clear_skills=True))
+
+
+def test_sync_telegram_uses_saved_title_and_emoji(_isolated_hermes_home, capsys):
+    telegram_result = {
+        "synced": True,
+        "title": "Home Assistant",
+        "emoji": "🏠",
+        "icon_custom_emoji_id": "icon-1",
+    }
+    with patch(
+        "hermes_cli.context_cmd._sync_telegram_topic",
+        return_value=telegram_result,
+    ) as sync:
+        cmd_context_set(
+            _args(
+                title="Home Assistant",
+                emoji="🏠",
+                json=True,
+            )
+        )
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["topic_name"] == "Home Assistant"
+    assert payload["telegram_sync"] == telegram_result
+    sync.assert_called_once_with(
+        chat_id="100",
+        thread_id="5",
+        title="Home Assistant",
+        emoji="🏠",
+    )
+
+
+def test_sync_telegram_can_reuse_existing_title(_isolated_hermes_home, capsys):
+    cmd_context_set(_args(title="Existing"))
+    capsys.readouterr()
+    with patch(
+        "hermes_cli.context_cmd._sync_telegram_topic",
+        return_value={"synced": True, "title": "Existing", "emoji": None},
+    ) as sync:
+        cmd_context_set(_args(sync_telegram=True))
+    sync.assert_called_once_with(
+        chat_id="100",
+        thread_id="5",
+        title="Existing",
+        emoji=None,
+    )
+
+
+def test_sync_telegram_rejects_other_platform(_isolated_hermes_home):
+    with pytest.raises(SystemExit):
+        cmd_context_set(_args(platform="discord", title="No", sync_telegram=True))
 
 
 # ---------------------------------------------------------------------------
