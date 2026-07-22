@@ -2213,8 +2213,26 @@ class TelegramAdapter(BasePlatformAdapter):
         thread_id = await self._create_dm_topic(chat_id_int, name=name)
         return str(thread_id) if thread_id else None
 
-    async def ensure_dm_topic(self, chat_id: str, topic_name: str, force_create: bool = False) -> Optional[str]:
-        """Return a private DM topic thread id, creating and persisting it if needed."""
+    async def ensure_dm_topic(
+        self,
+        chat_id: str,
+        topic_name: str,
+        force_create: bool = False,
+        persist: bool = True,
+    ) -> Optional[str]:
+        """Return a private DM topic thread id, creating it if needed.
+
+        When ``persist`` is True (default) a newly created topic is written back
+        to ``config.yaml`` (via ``_persist_dm_topic_thread_id``) so it is reused
+        across restarts — the right behaviour for stable named lanes (Gmail,
+        Планы, Объявления …).
+
+        When ``persist`` is False the topic is created and cached in memory for
+        this process only, and NOTHING is written to config — mirroring how
+        user-created topics are handled. Used for ephemeral, one-shot topics
+        (per-episode KinoPub notifications) whose unique titles would otherwise
+        accumulate dead entries in config that nothing can silently prune.
+        """
         name = str(topic_name or "").strip()
         if not name:
             return None
@@ -2245,25 +2263,32 @@ class TelegramAdapter(BasePlatformAdapter):
             self._dm_topics[cache_key] = thread_id
             return str(thread_id)
 
-        if chat_entry is None:
-            chat_entry = {"chat_id": chat_id_int, "topics": []}
-            self._dm_topics_config.append(chat_entry)
-        if topic_conf is None:
-            topic_conf = {"name": name}
-            chat_entry.setdefault("topics", []).append(topic_conf)
-
         thread_id = await self._create_dm_topic(
             chat_id_int,
             name=name,
-            icon_color=topic_conf.get("icon_color"),
-            icon_custom_emoji_id=topic_conf.get("icon_custom_emoji_id"),
+            icon_color=topic_conf.get("icon_color") if topic_conf else None,
+            icon_custom_emoji_id=(
+                topic_conf.get("icon_custom_emoji_id") if topic_conf else None
+            ),
         )
         if not thread_id:
             return None
 
-        topic_conf["thread_id"] = thread_id
         self._dm_topics[cache_key] = int(thread_id)
-        self._persist_dm_topic_thread_id(chat_id_int, name, int(thread_id), replace_existing=force_create)
+        if persist:
+            # Record in the in-memory config mirror and write config.yaml so the
+            # topic survives restarts. Skipped entirely for ephemeral topics so
+            # neither the file nor its in-memory mirror grows.
+            if chat_entry is None:
+                chat_entry = {"chat_id": chat_id_int, "topics": []}
+                self._dm_topics_config.append(chat_entry)
+            if topic_conf is None:
+                topic_conf = {"name": name}
+                chat_entry.setdefault("topics", []).append(topic_conf)
+            topic_conf["thread_id"] = thread_id
+            self._persist_dm_topic_thread_id(
+                chat_id_int, name, int(thread_id), replace_existing=force_create
+            )
         return str(thread_id)
 
     async def rename_dm_topic(
@@ -2828,6 +2853,14 @@ class TelegramAdapter(BasePlatformAdapter):
                     "[%s] DM topics setup failed (non-fatal): %s",
                     self.name, topics_err, exc_info=True,
                 )
+
+            # NOTE: there is intentionally no active reconciler that prunes
+            # deleted DM topics from config. Bot API has no silent existence
+            # check for a 1-on-1 DM topic — the only call that errors on a
+            # deleted topic is edit_forum_topic(name=...), which emits a visible
+            # "renamed the thread" message on every LIVE topic. Accumulation is
+            # avoided at the source instead: ephemeral lanes create topics with
+            # persist=False (see ensure_dm_topic), so nothing stale is written.
 
             return True
             

@@ -996,6 +996,80 @@ class TestDeliverCrossPlatformThreadId:
         )
 
     @pytest.mark.asyncio
+    async def test_named_telegram_dm_topic_is_created_and_used(self):
+        """topic_name creates a private Telegram topic before delivery."""
+        adapter, mock_target = self._setup_adapter_with_mock_target()
+        mock_target.ensure_dm_topic = AsyncMock(return_value="777")
+        delivery = {
+            "deliver_extra": {
+                "chat_id": "12345",
+                "topic_name": "KinoPub",
+            }
+        }
+
+        result = await adapter._deliver_cross_platform("telegram", "hello", delivery)
+
+        assert result.success is True
+        mock_target.ensure_dm_topic.assert_awaited_once_with(
+            "12345", "KinoPub", persist=True
+        )
+        mock_target.send.assert_awaited_once_with(
+            "12345",
+            "hello",
+            metadata={
+                "thread_id": "777",
+                "telegram_dm_topic_created_for_send": True,
+            },
+        )
+
+    @pytest.mark.asyncio
+    async def test_named_telegram_dm_topic_can_be_forced_new_per_delivery(self):
+        """new_topic_per_delivery creates a fresh Telegram topic every time."""
+        adapter, mock_target = self._setup_adapter_with_mock_target()
+        mock_target.ensure_dm_topic = AsyncMock(return_value="778")
+        delivery = {
+            "deliver_extra": {
+                "chat_id": "12345",
+                "topic_name": "KinoPub",
+                "new_topic_per_delivery": True,
+            }
+        }
+
+        await adapter._deliver_cross_platform("telegram", "hello", delivery)
+
+        mock_target.ensure_dm_topic.assert_awaited_once_with(
+            "12345", "KinoPub", force_create=True, persist=True
+        )
+        mock_target.send.assert_awaited_once_with(
+            "12345",
+            "hello",
+            metadata={
+                "thread_id": "778",
+                "telegram_dm_topic_created_for_send": True,
+            },
+        )
+
+    @pytest.mark.asyncio
+    async def test_named_topic_persist_false_is_forwarded(self):
+        """persist_topic=False is forwarded so ephemeral lanes skip config writes."""
+        adapter, mock_target = self._setup_adapter_with_mock_target()
+        mock_target.ensure_dm_topic = AsyncMock(return_value="779")
+        delivery = {
+            "deliver_extra": {
+                "chat_id": "12345",
+                "topic_name": "KinoPub — S1E1",
+                "new_topic_per_delivery": True,
+                "persist_topic": False,
+            }
+        }
+
+        await adapter._deliver_cross_platform("telegram", "hello", delivery)
+
+        mock_target.ensure_dm_topic.assert_awaited_once_with(
+            "12345", "KinoPub — S1E1", force_create=True, persist=False
+        )
+
+    @pytest.mark.asyncio
     async def test_no_thread_id_sends_no_metadata(self):
         """When no thread_id is present, metadata is None."""
         adapter, mock_target = self._setup_adapter_with_mock_target()

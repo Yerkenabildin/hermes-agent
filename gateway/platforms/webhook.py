@@ -1034,10 +1034,41 @@ class WebhookAdapter(BasePlatformAdapter):
                     error=f"No chat_id or home channel for {platform_name}",
                 )
 
-        # Pass thread_id from deliver_extra so Telegram forum topics work
-        metadata = None
+        # Pass a numeric thread_id directly, or resolve/create a named Telegram
+        # private topic on demand.  Named topics are stable across stale numeric
+        # IDs because the Telegram adapter persists and refreshes the binding.
+        metadata: Optional[Dict[str, Any]] = None
         thread_id = extra.get("message_thread_id") or extra.get("thread_id")
+        topic_name = extra.get("topic_name")
+        named_topic_created = False
+        if not thread_id and target_platform == Platform.TELEGRAM and topic_name:
+            ensure_dm_topic = getattr(adapter, "ensure_dm_topic", None)
+            if ensure_dm_topic is not None:
+                # persist_topic=False creates the topic without writing it to
+                # config.yaml — for ephemeral one-shot lanes (e.g. per-episode
+                # KinoPub topics) whose unique titles would otherwise pile up
+                # dead config entries that cannot be silently pruned later.
+                persist_topic = extra.get("persist_topic", True) is not False
+                if extra.get("new_topic_per_delivery") is True:
+                    thread_id = await ensure_dm_topic(
+                        chat_id, str(topic_name), force_create=True,
+                        persist=persist_topic,
+                    )
+                else:
+                    thread_id = await ensure_dm_topic(
+                        chat_id, str(topic_name), persist=persist_topic,
+                    )
+                named_topic_created = bool(thread_id)
+            if not thread_id:
+                logger.warning(
+                    "[webhook] Failed to create Telegram private DM topic '%s'; "
+                    "falling back to root chat %s",
+                    topic_name,
+                    chat_id,
+                )
         if thread_id:
-            metadata = {"thread_id": thread_id}
+            metadata = {"thread_id": str(thread_id)}
+            if named_topic_created:
+                metadata["telegram_dm_topic_created_for_send"] = True
 
         return await adapter.send(chat_id, content, metadata=metadata)

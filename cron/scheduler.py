@@ -854,6 +854,19 @@ def _resolve_single_delivery_target(job: dict, deliver_value: str) -> Optional[d
             chat_id, thread_id = parsed_chat_id, parsed_thread_id
         else:
             chat_id, thread_id = rest, None
+            # Telegram named DM topics: "<numeric_chat>:<name>" where the topic
+            # is given by NAME rather than a numeric thread id (e.g.
+            # "32500253:Почта"). _parse_target_ref only recognises numeric
+            # thread ids, so it reports is_explicit=False and the name would be
+            # swallowed into chat_id with thread_id=None — landing in the DM
+            # root. Preserve the name as thread_id here so the delivery layer's
+            # named-private-topic path (gateway/delivery.py -> ensure_dm_topic)
+            # can find-or-create the topic by title.
+            if platform_key == "telegram" and ":" in rest:
+                maybe_chat, maybe_name = rest.split(":", 1)
+                maybe_name = maybe_name.strip()
+                if maybe_chat.lstrip("-").isdigit() and maybe_name:
+                    chat_id, thread_id = maybe_chat, maybe_name
 
         # Resolve human-friendly labels like "Alice (dm)" to real IDs.
         try:
