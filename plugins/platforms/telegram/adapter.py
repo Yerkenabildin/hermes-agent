@@ -6387,7 +6387,17 @@ class TelegramAdapter(BasePlatformAdapter):
             return await self.send_image(chat_id, animation_url, caption, reply_to, metadata=metadata)
 
     async def send_typing(self, chat_id: str, metadata: Optional[Dict[str, Any]] = None) -> None:
-        """Send typing indicator."""
+        """Send typing indicator.
+
+        Suppressed for private turns. ``sendChatAction`` has no
+        ``receiver_user_id``, so "Hermes is typing…" is shown to the entire
+        group — announcing to everyone that someone is having a private
+        exchange, and cluttering the conversation the feature exists to keep
+        clean. The private reply's own placeholder already tells the one person
+        who should know that work is underway.
+        """
+        if self._is_ephemeral_metadata(metadata):
+            return
         if self._bot:
             _is_dm_topic: bool = False
             message_thread_id: Optional[int] = None

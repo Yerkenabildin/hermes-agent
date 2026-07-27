@@ -184,3 +184,29 @@ def test_delivery_ids_are_not_persisted_with_the_session():
     assert persisted["response_visibility"] == "sender"
     assert not any("ephemeral" in key for key in persisted)
     assert not any("receiver" in key for key in persisted)
+
+
+@pytest.mark.asyncio
+async def test_typing_indicator_is_suppressed_on_private_turns():
+    """sendChatAction has no receiver_user_id — "typing…" is chat-wide.
+
+    Showing it would announce to the whole group that someone is having a
+    private exchange, and clutter the conversation this feature exists to keep
+    clean.
+    """
+    adapter = _adapter()
+    adapter._bot.send_chat_action = AsyncMock()
+
+    await adapter.send_typing(CHAT_ID, metadata={"telegram_ephemeral": True})
+
+    adapter._bot.send_chat_action.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_typing_indicator_still_works_for_ordinary_turns():
+    adapter = _adapter()
+    adapter._bot.send_chat_action = AsyncMock()
+
+    await adapter.send_typing(CHAT_ID, metadata={"thread_id": "42"})
+
+    adapter._bot.send_chat_action.assert_awaited()
