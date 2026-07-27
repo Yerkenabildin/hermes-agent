@@ -384,6 +384,10 @@ class TelegramAdapter(BasePlatformAdapter):
         # endpoint) so later sends skip the doomed rich attempt entirely.
         self._rich_send_disabled: bool = False
         self._rich_draft_disabled: bool = False
+        # Bot API 10.2 ephemeral messages: `/private <prompt>` in a group gets
+        # an answer only the caller can see. Opt-in via
+        # platforms.telegram.extra.ephemeral — see _load_ephemeral_config().
+        self._load_ephemeral_config()
         # Buffer rapid/album photo updates so Telegram image bursts are handled
         # as a single MessageEvent instead of self-interrupting multiple turns.
         self._media_batch_delay_seconds = env_float("HERMES_TELEGRAM_MEDIA_BATCH_DELAY_SECONDS", 0.8)
@@ -1062,6 +1066,15 @@ class TelegramAdapter(BasePlatformAdapter):
 
     def _coerce_bool_extra(self, key: str, default: bool = False) -> bool:
         value = self.config.extra.get(key) if getattr(self.config, "extra", None) else None
+        return self._coerce_bool_value(value, default)
+
+    @staticmethod
+    def _coerce_bool_value(value: Any, default: bool = False) -> bool:
+        """Coerce a YAML-ish scalar to bool, falling back to ``default``.
+
+        Split out of :meth:`_coerce_bool_extra` so nested config sections can
+        use the same accepted spellings as top-level extras.
+        """
         if value is None:
             return default
         if isinstance(value, str):
@@ -1072,6 +1085,151 @@ class TelegramAdapter(BasePlatformAdapter):
                 return False
             return default
         return bool(value)
+
+    # ------------------------------------------------------------------
+    # Bot API 10.2 ephemeral messages — private replies inside a group
+    # ------------------------------------------------------------------
+
+    #: Fallback command set when the operator enables the feature without
+    #: naming commands explicitly.
+    DEFAULT_EPHEMERAL_COMMANDS = frozenset({"private"})
+    DEFAULT_EPHEMERAL_PLACEHOLDER = "⏳ Working…"
+
+    def _load_ephemeral_config(self) -> None:
+        """Parse ``platforms.telegram.extra.ephemeral`` into adapter state.
+
+        Shape::
+
+            platforms:
+              telegram:
+                extra:
+                  ephemeral:
+                    enabled: true
+                    commands: [private]
+                    placeholder: "⏳ Working…"
+                    stream_updates: true
+
+        Deliberately opt-in and deliberately config-only — there is no
+        ``HERMES_*`` counterpart, because this is behaviour, not deployment
+        wiring. Every parse failure degrades toward *less* privacy surface, not
+        more: a malformed section leaves the feature off rather than half-armed.
+        """
+        self._ephemeral_enabled = False
+        self._ephemeral_commands = self.DEFAULT_EPHEMERAL_COMMANDS
+        self._ephemeral_placeholder = self.DEFAULT_EPHEMERAL_PLACEHOLDER
+        self._ephemeral_stream_updates = True
+
+        extra = getattr(self.config, "extra", None) or {}
+        raw = extra.get("ephemeral")
+        if raw is None:
+            return
+        if not isinstance(raw, dict):
+            logger.warning(
+                "[%s] Ignoring invalid telegram.extra.ephemeral config (expected a "
+                "mapping, got %s) — private group replies stay disabled",
+                self.name, type(raw).__name__,
+            )
+            return
+
+        enabled = self._coerce_bool_value(raw.get("enabled"), False)
+        self._ephemeral_stream_updates = self._coerce_bool_value(
+            raw.get("stream_updates"), True
+        )
+
+        commands = self._parse_ephemeral_commands(raw.get("commands"))
+        if enabled and not commands:
+            # An enabled feature with no trigger can never actually enter
+            # private mode; say so instead of advertising a capability the
+            # adapter will never honour.
+            logger.warning(
+                "[%s] telegram.extra.ephemeral is enabled but lists no commands — "
+                "private group replies stay disabled",
+                self.name,
+            )
+            enabled = False
+        if commands:
+            self._ephemeral_commands = commands
+
+        placeholder = raw.get("placeholder")
+        if placeholder is not None:
+            text = str(placeholder).strip()
+            if not text:
+                logger.warning(
+                    "[%s] Ignoring blank telegram.extra.ephemeral.placeholder — "
+                    "using the default",
+                    self.name,
+                )
+            else:
+                if utf16_len(text) > self.MAX_MESSAGE_LENGTH:
+                    logger.warning(
+                        "[%s] telegram.extra.ephemeral.placeholder exceeds the "
+                        "%d-unit Telegram limit — truncating",
+                        self.name, self.MAX_MESSAGE_LENGTH,
+                    )
+                    # Slice by codepoint first, then shave: astral characters
+                    # cost two UTF-16 units, so a 4096-codepoint slice can
+                    # still be over the wire limit.
+                    text = text[: self.MAX_MESSAGE_LENGTH]
+                    while text and utf16_len(text) > self.MAX_MESSAGE_LENGTH:
+                        text = text[:-1]
+                self._ephemeral_placeholder = text
+
+        self._ephemeral_enabled = enabled
+
+    def _parse_ephemeral_commands(self, raw: Any) -> frozenset:
+        """Normalize the configured command names to bare lowercase words.
+
+        Accepts a list or the CSV string form the other Telegram extras take.
+        Returns an empty frozenset when the operator explicitly configured no
+        usable command, and the default set when the value's *type* is wrong
+        (a typo shouldn't silently widen or narrow the trigger surface).
+        """
+        if raw is None:
+            return self.DEFAULT_EPHEMERAL_COMMANDS
+        if isinstance(raw, str):
+            entries: list = raw.split(",")
+        elif isinstance(raw, (list, tuple, set, frozenset)):
+            entries = list(raw)
+        else:
+            logger.warning(
+                "[%s] Ignoring invalid telegram.extra.ephemeral.commands "
+                "(expected a list or comma-separated string, got %s) — using %s",
+                self.name, type(raw).__name__, sorted(self.DEFAULT_EPHEMERAL_COMMANDS),
+            )
+            return self.DEFAULT_EPHEMERAL_COMMANDS
+
+        names = set()
+        for entry in entries:
+            if not isinstance(entry, str):
+                logger.warning(
+                    "[%s] Ignoring invalid telegram.extra.ephemeral command: %r",
+                    self.name, entry,
+                )
+                continue
+            name = entry.strip().lstrip("/").strip().lower()
+            if not name:
+                logger.warning(
+                    "[%s] Ignoring blank telegram.extra.ephemeral command entry",
+                    self.name,
+                )
+                continue
+            names.add(name)
+        return frozenset(names)
+
+    def _is_ephemeral_command(self, command: Optional[str]) -> bool:
+        """Whether ``command`` should run as a private group interaction.
+
+        Note this only answers "is this command *configured* private". It is
+        never sufficient on its own: the inbound update must also carry a real
+        ``ephemeral_message_id``, otherwise an old client that sent the command
+        publicly would have its arguments treated as private.
+        """
+        if not getattr(self, "_ephemeral_enabled", False):
+            return False
+        if not command:
+            return False
+        name = str(command).strip().lstrip("/").strip().lower()
+        return name in getattr(self, "_ephemeral_commands", frozenset())
 
     def _link_preview_kwargs(self) -> Dict[str, Any]:
         if not getattr(self, "_disable_link_previews", False):
