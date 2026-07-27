@@ -1384,6 +1384,115 @@ class TelegramAdapter(BasePlatformAdapter):
             },
         )
 
+    def _ephemeral_identity(
+        self, chat_id: str, message_id: Optional[str], metadata: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Build the ``(chat, receiver, ephemeral_message_id)`` address tuple.
+
+        Ephemeral messages are not addressable by ``message_id`` — that field is
+        0 on the wire. Returns None when any part is missing, so the caller can
+        fail rather than guess: guessing here would mean editing or deleting
+        some *other* message in a group chat.
+        """
+        receiver_id = metadata.get("telegram_receiver_user_id")
+        ephemeral_id = metadata.get("telegram_ephemeral_message_id", message_id)
+        if receiver_id is None or ephemeral_id is None:
+            return None
+        try:
+            return {
+                "chat_id": normalize_telegram_chat_id(chat_id),
+                "receiver_user_id": int(receiver_id),
+                "ephemeral_message_id": int(ephemeral_id),
+            }
+        except (TypeError, ValueError):
+            return None
+
+    async def _edit_ephemeral_text(
+        self, chat_id: str, message_id: str, content: str, metadata: Dict[str, Any]
+    ) -> SendResult:
+        """Edit a private message in place via ``editEphemeralMessageText``.
+
+        This is the workhorse of the whole feature: the 15-second initiation
+        window applies only to *starting* a private exchange, so a placeholder
+        claimed in time can be edited for as long as the agent runs.
+
+        As with the send path, none of the ordinary recovery routes are
+        available — rich finalize (no ``rich_message`` parameter on this
+        endpoint), overflow split (extra messages need anchors we no longer
+        have), or a fresh send. Overlong content is truncated with a private
+        notice; everything else fails closed.
+        """
+        identity = self._ephemeral_identity(chat_id, message_id, metadata)
+        if identity is None:
+            logger.warning(
+                "[%s] Refusing ephemeral edit without a receiver and message id "
+                "(no public fallback)", self.name,
+            )
+            return SendResult(
+                success=False,
+                error="ephemeral_delivery_unavailable",
+                retryable=False,
+                error_kind="permission",
+            )
+
+        formatted = self._fit_ephemeral_text(self.format_message(content))
+        payload = dict(identity, text=formatted, parse_mode=ParseMode.MARKDOWN_V2)
+        if getattr(self, "_disable_link_previews", False):
+            payload["link_preview_options"] = {"is_disabled": True}
+
+        try:
+            await self._bot.do_api_request("editEphemeralMessageText", api_kwargs=payload)
+        except Exception as exc:
+            if self._is_markdown_parse_error(exc):
+                logger.warning(
+                    "[%s] MarkdownV2 parse failed on ephemeral edit, retrying as "
+                    "plain text: %s", self.name, exc,
+                )
+                payload["text"] = self._fit_ephemeral_text(_strip_mdv2(formatted))
+                payload["parse_mode"] = None
+                try:
+                    await self._bot.do_api_request(
+                        "editEphemeralMessageText", api_kwargs=payload,
+                    )
+                except Exception as plain_exc:
+                    return self._ephemeral_failure(plain_exc)
+            else:
+                # Includes the expected end-of-life case: the message expired or
+                # the user's client restarted. There is nothing to recover to —
+                # a fresh send would be public and the answer is private.
+                return self._ephemeral_failure(exc)
+
+        return SendResult(
+            success=True,
+            message_id=str(identity["ephemeral_message_id"]),
+            raw_response={
+                "telegram_ephemeral": True,
+                "receiver_user_id": str(identity["receiver_user_id"]),
+                "ephemeral_message_id": str(identity["ephemeral_message_id"]),
+            },
+        )
+
+    async def _delete_ephemeral_message(
+        self, chat_id: str, message_id: str, metadata: Dict[str, Any]
+    ) -> bool:
+        """Delete a private message via ``deleteEphemeralMessage``."""
+        identity = self._ephemeral_identity(chat_id, message_id, metadata)
+        if identity is None:
+            # Never fall through to deleteMessage: the ephemeral id would be
+            # read as an ordinary message id and could delete someone else's
+            # message in the group.
+            logger.debug(
+                "[%s] Skipping ephemeral delete without a receiver and message id",
+                self.name,
+            )
+            return False
+        try:
+            await self._bot.do_api_request("deleteEphemeralMessage", api_kwargs=identity)
+            return True
+        except Exception as exc:
+            logger.debug("[%s] Failed to delete ephemeral message: %s", self.name, exc)
+            return False
+
     def _ephemeral_failure(self, exc: Exception) -> SendResult:
         """Classify a failed private delivery — always without a public retry.
 
@@ -3873,6 +3982,15 @@ class TelegramAdapter(BasePlatformAdapter):
         if not self._bot:
             return SendResult(success=False, error="Not connected")
 
+        # Private (Bot API 10.2) messages live on their own endpoint and are
+        # addressed by (chat, receiver, ephemeral id), not by message_id.
+        # Branch before rich finalize and the overflow split, neither of which
+        # exists for ephemeral messages.
+        if self._is_ephemeral_metadata(metadata):
+            return await self._edit_ephemeral_text(
+                chat_id, message_id, content, metadata or {},
+            )
+
         # Rich finalize (Bot API 10.1): when the completed content has
         # constructs the legacy MarkdownV2 edit degrades (tables → bullet
         # lists, task lists, <details>, block math) and rich is available,
@@ -4242,7 +4360,12 @@ class TelegramAdapter(BasePlatformAdapter):
             continuation_message_ids=tuple(continuation_ids),
         )
 
-    async def delete_message(self, chat_id: str, message_id: str) -> bool:
+    async def delete_message(
+        self,
+        chat_id: str,
+        message_id: str,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> bool:
         """Delete a previously sent Telegram message.
 
         Used by the stream consumer's fresh-final cleanup path (ported
@@ -4251,9 +4374,15 @@ class TelegramAdapter(BasePlatformAdapter):
         Telegram's Bot API ``deleteMessage`` works for bot-posted
         messages in the last 48 hours.  Failures are non-fatal — the
         caller leaves the preview in place and logs at debug level.
+
+        ``metadata`` selects the endpoint: a private (Bot API 10.2) message is
+        addressed by ``(chat, receiver, ephemeral id)`` and is unreachable via
+        ``deleteMessage``, where its id would be read as an ordinary message id.
         """
         if not self._bot:
             return False
+        if self._is_ephemeral_metadata(metadata):
+            return await self._delete_ephemeral_message(chat_id, message_id, metadata or {})
         try:
             await self._bot.delete_message(
                 chat_id=normalize_telegram_chat_id(chat_id),

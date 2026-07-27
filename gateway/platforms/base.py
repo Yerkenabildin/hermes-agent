@@ -2798,11 +2798,17 @@ class BasePlatformAdapter(ABC):
         self,
         chat_id: str,
         message_id: str,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> bool:
         """
         Delete a previously sent message.  Optional — platforms that don't
         support deletion return ``False`` and callers fall back to leaving
         the message in place.
+
+        ``metadata`` carries the same per-send delivery contract as
+        :meth:`send`/:meth:`edit_message`, for platforms where a message id
+        alone doesn't identify the message (e.g. Telegram's ephemeral messages,
+        addressed by chat + receiver + ephemeral id).  Overrides may ignore it.
 
         Used by the stream consumer's fresh-final cleanup path (see
         openclaw/openclaw#72038) to remove long-lived preview messages
