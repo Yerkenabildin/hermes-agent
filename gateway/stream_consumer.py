@@ -22,6 +22,7 @@ import queue
 import re
 import time
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any, Callable, Optional
 
 from gateway.platforms.base import BasePlatformAdapter as _BasePlatformAdapter
@@ -224,6 +225,13 @@ class GatewayStreamConsumer:
             self._preview_message_ids.add(str(initial_message_id))
             self._already_sent = True
 
+        # Sender-visible delivery (Telegram's private group replies). The
+        # response belongs to one participant, and the platform can only keep
+        # that promise for the single message already claimed for it — every
+        # *new* message the consumer would create lands in the shared chat
+        # instead. See _adapter_send, which is where that is enforced.
+        self._private_delivery = (metadata or {}).get("visibility") == "sender"
+
     def _metadata_for_send(
         self,
         *,
@@ -282,6 +290,36 @@ class GatewayStreamConsumer:
                 await result
         except Exception:
             pass
+
+    async def _adapter_send(self, **kwargs):
+        """Create a new platform message — unless the reply must stay private.
+
+        Every route in this consumer that puts a *new* message on screen goes
+        through here: the first send, a new segment after a tool boundary,
+        interim commentary, an overflow continuation, the fresh-final
+        re-delivery, and the fallback after a failed edit. All of them exist to
+        keep a reply visible, and all of them create an ordinary message in the
+        chat.
+
+        For a sender-visible reply that ordinary message is the leak. The
+        platform's privacy promise is attached to the message already claimed
+        for this turn, so there is exactly one place the text may go, and if
+        editing it fails the answer is lost rather than published. Returning a
+        non-retryable failure keeps callers on their existing "delivery didn't
+        work" branches instead of needing to know about privacy.
+        """
+        if self._private_delivery:
+            logger.debug(
+                "Suppressing a new message on a private turn — edits only"
+            )
+            return SimpleNamespace(
+                success=False,
+                message_id=None,
+                error="private_delivery_no_new_messages",
+                retryable=False,
+                raw_response=None,
+            )
+        return await self.adapter.send(**kwargs)
 
     async def _edit_message(
         self,
@@ -845,7 +883,7 @@ class GatewayStreamConsumer:
         if not text.strip():
             return reply_to_id
         try:
-            result = await self.adapter.send(
+            result = await self._adapter_send(
                 chat_id=self.chat_id,
                 content=text,
                 reply_to=reply_to_id,
@@ -965,7 +1003,7 @@ class GatewayStreamConsumer:
             # Try sending with one retry on flood-control errors.
             result = None
             for attempt in range(2):
-                result = await self.adapter.send(
+                result = await self._adapter_send(
                     chat_id=self.chat_id,
                     content=chunk,
                     metadata=self._metadata_for_send(final=True),
@@ -1062,6 +1100,11 @@ class GatewayStreamConsumer:
         the chat type (e.g. Telegram drafts are DM-only) and platform-version
         gates (e.g. python-telegram-bot 22.6+).
         """
+        # A native draft is a separate, ordinary object on the platform —
+        # Telegram's sendMessageDraft has no receiver_user_id — so a "private"
+        # turn streamed as drafts would preview the answer to the whole chat.
+        if self._private_delivery:
+            return False
         transport = (self.cfg.transport or "edit").lower()
         if transport == "edit":
             return False
@@ -1153,7 +1196,7 @@ class GatewayStreamConsumer:
         if not tail.strip():
             return
         try:
-            result = await self.adapter.send(
+            result = await self._adapter_send(
                 chat_id=self.chat_id,
                 content=tail,
                 metadata=self.metadata,
@@ -1189,7 +1232,7 @@ class GatewayStreamConsumer:
         if not text.strip():
             return False
         try:
-            result = await self.adapter.send(
+            result = await self._adapter_send(
                 chat_id=self.chat_id,
                 content=text,
                 metadata=self.metadata,
@@ -1225,6 +1268,12 @@ class GatewayStreamConsumer:
 
         Ported from openclaw/openclaw#72038.
         """
+        # Fresh-final re-delivers the answer as a NEW message and deletes the
+        # preview. On a private turn the new message would be public and the
+        # deletion would remove the only private copy — the exact inversion of
+        # what this feature promises.
+        if self._private_delivery:
+            return False
         threshold = getattr(self.cfg, "fresh_final_after_seconds", 0.0) or 0.0
         if threshold <= 0:
             return False
@@ -1326,7 +1375,7 @@ class GatewayStreamConsumer:
         if self._message_id and self._message_id != "__no_edit__":
             stale_ids.add(self._message_id)
         try:
-            result = await self.adapter.send(
+            result = await self._adapter_send(
                 chat_id=self.chat_id,
                 content=text,
                 metadata=self._metadata_for_send(final=True),
@@ -1641,7 +1690,7 @@ class GatewayStreamConsumer:
             else:
                 # First message — send new, threaded to the original user message
                 # so it lands in the correct topic/thread.
-                result = await self.adapter.send(
+                result = await self._adapter_send(
                     chat_id=self.chat_id,
                     content=text,
                     reply_to=self._initial_reply_to_id,

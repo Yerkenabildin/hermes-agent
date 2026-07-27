@@ -13141,6 +13141,23 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         except Exception:
             return {}
 
+    def _response_metadata_for_event(
+        self,
+        event,
+        reply_to_message_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Routing metadata for a reply, including this turn's delivery contract.
+
+        ``_thread_metadata_for_source`` answers "which thread does this belong
+        in". That is not enough for a turn whose reply is addressed to one
+        participant: the private delivery ids live on the event, and a send that
+        loses them is delivered to the whole chat. Any reply path for a private
+        turn must build its metadata here rather than from the source alone.
+        """
+        metadata = self._thread_metadata_for_source(event.source, reply_to_message_id) or {}
+        metadata.update(getattr(event, "response_metadata", None) or {})
+        return metadata or None
+
     def _thread_metadata_for_source(
         self,
         source,
@@ -15272,7 +15289,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             else bool(_plat_streaming)
         )
 
-        _thread_metadata: Optional[Dict[str, Any]] = self._thread_metadata_for_source(source, event_message_id)
+        # _response_metadata_for_event, not _thread_metadata_for_source: a
+        # private turn's delivery ids live on the event, and a stream that
+        # loses them streams into the group.
+        _thread_metadata: Optional[Dict[str, Any]] = self._response_metadata_for_event(event, event_message_id)
 
         if _streaming_enabled:
             try:
@@ -15317,6 +15337,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         metadata=_thread_metadata,
                         on_before_finalize=_pause_typing_before_finalize,
                         initial_reply_to_id=event_message_id,
+                        # Private turns already claimed a message inside
+                        # Telegram's 15-second window; stream into it.
+                        initial_message_id=(
+                            getattr(event, "response_metadata", None) or {}
+                        ).get("telegram_ephemeral_message_id"),
                     )
             except Exception as _sc_err:
                 logger.debug("Proxy: could not set up stream consumer: %s", _sc_err)
@@ -16357,6 +16382,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         else:
             _status_thread_metadata = self._thread_metadata_for_source(source, event_message_id) if _progress_thread_id else None
 
+        # A private turn's delivery contract has to reach the stream consumer
+        # whether or not there is any thread routing to carry it: without it the
+        # consumer's edits resolve to the ordinary endpoint and the reply
+        # becomes visible to the chat.
+        _private_delivery_metadata = getattr(event, "response_metadata", None) or {}
+        if _private_delivery_metadata:
+            _status_thread_metadata = {
+                **(_status_thread_metadata or {}),
+                **_private_delivery_metadata,
+            }
+
         def _status_callback_sync(event_type: str, message: str) -> None:
             if not _status_adapter or not _run_still_current():
                 return
@@ -16537,6 +16573,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             ),
                             on_before_finalize=_pause_typing_before_finalize,
                             initial_reply_to_id=event_message_id,
+                            # Private turns already claimed a message inside
+                            # Telegram's 15-second window; stream into it.
+                            initial_message_id=(
+                                getattr(event, "response_metadata", None) or {}
+                            ).get("telegram_ephemeral_message_id"),
                         )
                         if _want_stream_deltas:
                             def _stream_delta_cb(text: str) -> None:
