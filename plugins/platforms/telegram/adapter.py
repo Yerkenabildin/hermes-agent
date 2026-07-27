@@ -15,6 +15,7 @@ import logging
 import os
 import html as _html
 import re
+import time
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Set, Any
 
@@ -384,6 +385,10 @@ class TelegramAdapter(BasePlatformAdapter):
         # endpoint) so later sends skip the doomed rich attempt entirely.
         self._rich_send_disabled: bool = False
         self._rich_draft_disabled: bool = False
+        # Bot API 10.2 ephemeral messages: `/private <prompt>` in a group gets
+        # an answer only the caller can see. Opt-in via
+        # platforms.telegram.extra.ephemeral — see _load_ephemeral_config().
+        self._load_ephemeral_config()
         # Buffer rapid/album photo updates so Telegram image bursts are handled
         # as a single MessageEvent instead of self-interrupting multiple turns.
         self._media_batch_delay_seconds = env_float("HERMES_TELEGRAM_MEDIA_BATCH_DELAY_SECONDS", 0.8)
@@ -1062,6 +1067,15 @@ class TelegramAdapter(BasePlatformAdapter):
 
     def _coerce_bool_extra(self, key: str, default: bool = False) -> bool:
         value = self.config.extra.get(key) if getattr(self.config, "extra", None) else None
+        return self._coerce_bool_value(value, default)
+
+    @staticmethod
+    def _coerce_bool_value(value: Any, default: bool = False) -> bool:
+        """Coerce a YAML-ish scalar to bool, falling back to ``default``.
+
+        Split out of :meth:`_coerce_bool_extra` so nested config sections can
+        use the same accepted spellings as top-level extras.
+        """
         if value is None:
             return default
         if isinstance(value, str):
@@ -1072,6 +1086,616 @@ class TelegramAdapter(BasePlatformAdapter):
                 return False
             return default
         return bool(value)
+
+    # ------------------------------------------------------------------
+    # Bot API 10.2 ephemeral messages — private replies inside a group
+    # ------------------------------------------------------------------
+
+    #: Fallback command set when the operator enables the feature without
+    #: naming commands explicitly.
+    DEFAULT_EPHEMERAL_COMMANDS = frozenset({"private"})
+    DEFAULT_EPHEMERAL_PLACEHOLDER = "⏳ Working…"
+
+    #: Registry commands that exist *only* to be answered privately (the
+    #: ``private`` CommandDef in hermes_cli/commands.py). Unlike an ordinary
+    #: command an operator opted into private mode, these have no meaningful
+    #: public behaviour, so they are dropped from any menu that cannot carry
+    #: ``is_ephemeral`` rather than advertised as ordinary commands. A command
+    #: named /private that answers into the group is precisely the trap this
+    #: feature exists to avoid.
+    EPHEMERAL_ONLY_COMMANDS = frozenset({"private"})
+
+    def _load_ephemeral_config(self) -> None:
+        """Parse ``platforms.telegram.extra.ephemeral`` into adapter state.
+
+        Shape::
+
+            platforms:
+              telegram:
+                extra:
+                  ephemeral:
+                    enabled: true
+                    commands: [private]
+                    placeholder: "⏳ Working…"
+                    stream_updates: true
+
+        Deliberately opt-in and deliberately config-only — there is no
+        ``HERMES_*`` counterpart, because this is behaviour, not deployment
+        wiring. Every parse failure degrades toward *less* privacy surface, not
+        more: a malformed section leaves the feature off rather than half-armed.
+        """
+        self._ephemeral_enabled = False
+        self._ephemeral_commands = self.DEFAULT_EPHEMERAL_COMMANDS
+        self._ephemeral_placeholder = self.DEFAULT_EPHEMERAL_PLACEHOLDER
+        self._ephemeral_stream_updates = True
+
+        extra = getattr(self.config, "extra", None) or {}
+        raw = extra.get("ephemeral")
+        if raw is None:
+            return
+        if not isinstance(raw, dict):
+            logger.warning(
+                "[%s] Ignoring invalid telegram.extra.ephemeral config (expected a "
+                "mapping, got %s) — private group replies stay disabled",
+                self.name, type(raw).__name__,
+            )
+            return
+
+        enabled = self._coerce_bool_value(raw.get("enabled"), False)
+        self._ephemeral_stream_updates = self._coerce_bool_value(
+            raw.get("stream_updates"), True
+        )
+
+        commands = self._parse_ephemeral_commands(raw.get("commands"))
+        if enabled and not commands:
+            # An enabled feature with no trigger can never actually enter
+            # private mode; say so instead of advertising a capability the
+            # adapter will never honour.
+            logger.warning(
+                "[%s] telegram.extra.ephemeral is enabled but lists no commands — "
+                "private group replies stay disabled",
+                self.name,
+            )
+            enabled = False
+        if commands:
+            self._ephemeral_commands = commands
+
+        placeholder = raw.get("placeholder")
+        if placeholder is not None:
+            text = str(placeholder).strip()
+            if not text:
+                logger.warning(
+                    "[%s] Ignoring blank telegram.extra.ephemeral.placeholder — "
+                    "using the default",
+                    self.name,
+                )
+            else:
+                if utf16_len(text) > self.MAX_MESSAGE_LENGTH:
+                    logger.warning(
+                        "[%s] telegram.extra.ephemeral.placeholder exceeds the "
+                        "%d-unit Telegram limit — truncating",
+                        self.name, self.MAX_MESSAGE_LENGTH,
+                    )
+                    # Slice by codepoint first, then shave: astral characters
+                    # cost two UTF-16 units, so a 4096-codepoint slice can
+                    # still be over the wire limit.
+                    text = text[: self.MAX_MESSAGE_LENGTH]
+                    while text and utf16_len(text) > self.MAX_MESSAGE_LENGTH:
+                        text = text[:-1]
+                self._ephemeral_placeholder = text
+
+        self._ephemeral_enabled = enabled
+
+    def _parse_ephemeral_commands(self, raw: Any) -> frozenset:
+        """Normalize the configured command names to bare lowercase words.
+
+        Accepts a list or the CSV string form the other Telegram extras take.
+        Returns an empty frozenset when the operator explicitly configured no
+        usable command, and the default set when the value's *type* is wrong
+        (a typo shouldn't silently widen or narrow the trigger surface).
+        """
+        if raw is None:
+            return self.DEFAULT_EPHEMERAL_COMMANDS
+        if isinstance(raw, str):
+            entries: list = raw.split(",")
+        elif isinstance(raw, (list, tuple, set, frozenset)):
+            entries = list(raw)
+        else:
+            logger.warning(
+                "[%s] Ignoring invalid telegram.extra.ephemeral.commands "
+                "(expected a list or comma-separated string, got %s) — using %s",
+                self.name, type(raw).__name__, sorted(self.DEFAULT_EPHEMERAL_COMMANDS),
+            )
+            return self.DEFAULT_EPHEMERAL_COMMANDS
+
+        names = set()
+        for entry in entries:
+            if not isinstance(entry, str):
+                logger.warning(
+                    "[%s] Ignoring invalid telegram.extra.ephemeral command: %r",
+                    self.name, entry,
+                )
+                continue
+            name = entry.strip().lstrip("/").strip().lower()
+            if not name:
+                logger.warning(
+                    "[%s] Ignoring blank telegram.extra.ephemeral command entry",
+                    self.name,
+                )
+                continue
+            names.add(name)
+        return frozenset(names)
+
+    #: Appended when a private answer doesn't fit one ephemeral message. There
+    #: is no safe continuation: a second send needs a fresh anchor, and the
+    #: 15-second window closed long before a long answer finished generating.
+    EPHEMERAL_TRUNCATION_NOTICE = (
+        "\n\n[Truncated — this is a private group reply and can't be continued "
+        "here. Message me directly for the full answer.]"
+    )
+
+    @staticmethod
+    def _is_ephemeral_metadata(metadata: Optional[Dict[str, Any]]) -> bool:
+        """Whether this send must go out as a private (ephemeral) message.
+
+        Keyed off an explicit flag rather than the presence of a receiver id, so
+        metadata that merely *mentions* a user can never route a public reply
+        into the private path — or, far worse, the reverse.
+        """
+        return bool(metadata) and metadata.get("telegram_ephemeral") is True
+
+    def _ephemeral_send_payload(
+        self, chat_id: str, text: str, metadata: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Build the sendMessage payload, or None when it can't be private.
+
+        A non-admin bot may only initiate an ephemeral message within 15 seconds
+        of an eligible action, and only with an anchor: the ``callback_query_id``
+        of a callback it received, or the ``ephemeral_message_id`` of an inbound
+        ephemeral message. Without a receiver or an anchor there is no private
+        delivery to attempt — and the caller must not "try anyway", because
+        Telegram would deliver an ordinary public message instead.
+        """
+        receiver_id = metadata.get("telegram_receiver_user_id")
+        callback_query_id = metadata.get("telegram_callback_query_id")
+        reply_anchor = metadata.get("telegram_reply_ephemeral_message_id")
+        if receiver_id is None or (callback_query_id is None and reply_anchor is None):
+            return None
+        try:
+            payload: Dict[str, Any] = {
+                "chat_id": normalize_telegram_chat_id(chat_id),
+                "receiver_user_id": int(receiver_id),
+                "text": text,
+            }
+            if callback_query_id is not None:
+                payload["callback_query_id"] = str(callback_query_id)
+            else:
+                payload["reply_parameters"] = {"ephemeral_message_id": int(reply_anchor)}
+        except (TypeError, ValueError):
+            return None
+        if getattr(self, "_disable_link_previews", False):
+            payload["link_preview_options"] = {"is_disabled": True}
+        return payload
+
+    def _fit_ephemeral_text(self, text: str) -> str:
+        """Bound text to one message, truncating deterministically if needed.
+
+        The ordinary send path splits an overlong reply across several messages.
+        That is not available here — each extra message would need its own
+        anchor inside a window that has already closed — so the answer is cut
+        and the user is told, rather than silently clipped or leaked into a
+        public continuation.
+        """
+        if utf16_len(text) <= self.MAX_MESSAGE_LENGTH:
+            return text
+        budget = self.MAX_MESSAGE_LENGTH - utf16_len(self.EPHEMERAL_TRUNCATION_NOTICE)
+        head = text[:budget]
+        # Astral characters cost two UTF-16 units, so a codepoint slice can
+        # still overshoot the wire limit.
+        while head and utf16_len(head) > budget:
+            head = head[:-1]
+        return head.rstrip() + self.EPHEMERAL_TRUNCATION_NOTICE
+
+    @staticmethod
+    def _ephemeral_id_from_response(response: Any) -> Optional[int]:
+        """Pull ephemeral_message_id out of a raw sendMessage result.
+
+        The response's ``message_id`` is 0 for ephemeral messages; the ephemeral
+        id is the only handle for editing or deleting it later.
+        """
+        if isinstance(response, dict):
+            value = response.get("ephemeral_message_id")
+            if value is None:
+                value = (response.get("result") or {}).get("ephemeral_message_id")
+        else:
+            value = getattr(response, "ephemeral_message_id", None)
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            return None
+        return value or None
+
+    async def _send_ephemeral_text(
+        self, chat_id: str, content: str, metadata: Dict[str, Any]
+    ) -> SendResult:
+        """Send one private message, or fail. Never anything in between.
+
+        Deliberately does *not* mirror the ordinary send path's recovery ladder.
+        Thread-fallback, chunking and a plain public resend all exist to get a
+        message delivered somehow; here "somehow" means in front of the group.
+        The single retry that survives is MarkdownV2 → plain text, because it
+        stays on the ephemeral endpoint.
+        """
+        # A private turn owns exactly one message. Callers that reach send()
+        # after the placeholder exists — a busy acknowledgement, an error
+        # notice, a non-streaming final answer — are all past the 15-second
+        # window, so there is no second message to open even if we wanted one.
+        # Write into the message the turn already owns.
+        if metadata.get("telegram_ephemeral_message_id") is not None:
+            return await self._edit_ephemeral_text(
+                chat_id, str(metadata["telegram_ephemeral_message_id"]), content, metadata,
+            )
+
+        payload = self._ephemeral_send_payload(chat_id, "", metadata)
+        if payload is None:
+            logger.warning(
+                "[%s] Refusing ephemeral send without a receiver and anchor "
+                "(no public fallback)", self.name,
+            )
+            return SendResult(
+                success=False,
+                error="ephemeral_delivery_unavailable",
+                retryable=False,
+                error_kind="permission",
+            )
+
+        formatted = self._fit_ephemeral_text(self.format_message(content))
+        payload["text"] = formatted
+        payload["parse_mode"] = ParseMode.MARKDOWN_V2
+
+        try:
+            response = await self._bot.do_api_request("sendMessage", api_kwargs=payload)
+        except Exception as exc:
+            if self._is_markdown_parse_error(exc):
+                logger.warning(
+                    "[%s] MarkdownV2 parse failed on ephemeral send, retrying as "
+                    "plain text: %s", self.name, exc,
+                )
+                payload["text"] = self._fit_ephemeral_text(_strip_mdv2(formatted))
+                payload["parse_mode"] = None
+                try:
+                    response = await self._bot.do_api_request("sendMessage", api_kwargs=payload)
+                except Exception as plain_exc:
+                    return self._ephemeral_failure(plain_exc)
+            else:
+                return self._ephemeral_failure(exc)
+
+        ephemeral_id = self._ephemeral_id_from_response(response)
+        if ephemeral_id is None:
+            # Telegram accepted something, but not an ephemeral message we can
+            # address again. Report failure rather than let a caller believe it
+            # holds a placeholder it can edit.
+            logger.warning(
+                "[%s] Ephemeral send returned no ephemeral_message_id", self.name,
+            )
+            return SendResult(
+                success=False,
+                error="ephemeral_id_missing",
+                retryable=False,
+                error_kind="unknown",
+            )
+
+        return SendResult(
+            success=True,
+            message_id=str(ephemeral_id),
+            raw_response={
+                "telegram_ephemeral": True,
+                "receiver_user_id": str(payload["receiver_user_id"]),
+                "ephemeral_message_id": str(ephemeral_id),
+            },
+        )
+
+    def _ephemeral_identity(
+        self, chat_id: str, message_id: Optional[str], metadata: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Build the ``(chat, receiver, ephemeral_message_id)`` address tuple.
+
+        Ephemeral messages are not addressable by ``message_id`` — that field is
+        0 on the wire. Returns None when any part is missing, so the caller can
+        fail rather than guess: guessing here would mean editing or deleting
+        some *other* message in a group chat.
+        """
+        receiver_id = metadata.get("telegram_receiver_user_id")
+        ephemeral_id = metadata.get("telegram_ephemeral_message_id", message_id)
+        if receiver_id is None or ephemeral_id is None:
+            return None
+        try:
+            return {
+                "chat_id": normalize_telegram_chat_id(chat_id),
+                "receiver_user_id": int(receiver_id),
+                "ephemeral_message_id": int(ephemeral_id),
+            }
+        except (TypeError, ValueError):
+            return None
+
+    async def _edit_ephemeral_text(
+        self, chat_id: str, message_id: str, content: str, metadata: Dict[str, Any]
+    ) -> SendResult:
+        """Edit a private message in place via ``editEphemeralMessageText``.
+
+        This is the workhorse of the whole feature: the 15-second initiation
+        window applies only to *starting* a private exchange, so a placeholder
+        claimed in time can be edited for as long as the agent runs.
+
+        As with the send path, none of the ordinary recovery routes are
+        available — rich finalize (no ``rich_message`` parameter on this
+        endpoint), overflow split (extra messages need anchors we no longer
+        have), or a fresh send. Overlong content is truncated with a private
+        notice; everything else fails closed.
+        """
+        identity = self._ephemeral_identity(chat_id, message_id, metadata)
+        if identity is None:
+            logger.warning(
+                "[%s] Refusing ephemeral edit without a receiver and message id "
+                "(no public fallback)", self.name,
+            )
+            return SendResult(
+                success=False,
+                error="ephemeral_delivery_unavailable",
+                retryable=False,
+                error_kind="permission",
+            )
+
+        formatted = self._fit_ephemeral_text(self.format_message(content))
+        payload = dict(identity, text=formatted, parse_mode=ParseMode.MARKDOWN_V2)
+        if getattr(self, "_disable_link_previews", False):
+            payload["link_preview_options"] = {"is_disabled": True}
+
+        try:
+            await self._bot.do_api_request("editEphemeralMessageText", api_kwargs=payload)
+        except Exception as exc:
+            if self._is_markdown_parse_error(exc):
+                logger.warning(
+                    "[%s] MarkdownV2 parse failed on ephemeral edit, retrying as "
+                    "plain text: %s", self.name, exc,
+                )
+                payload["text"] = self._fit_ephemeral_text(_strip_mdv2(formatted))
+                payload["parse_mode"] = None
+                try:
+                    await self._bot.do_api_request(
+                        "editEphemeralMessageText", api_kwargs=payload,
+                    )
+                except Exception as plain_exc:
+                    return self._ephemeral_failure(plain_exc)
+            else:
+                # Includes the expected end-of-life case: the message expired or
+                # the user's client restarted. There is nothing to recover to —
+                # a fresh send would be public and the answer is private.
+                return self._ephemeral_failure(exc)
+
+        return SendResult(
+            success=True,
+            message_id=str(identity["ephemeral_message_id"]),
+            raw_response={
+                "telegram_ephemeral": True,
+                "receiver_user_id": str(identity["receiver_user_id"]),
+                "ephemeral_message_id": str(identity["ephemeral_message_id"]),
+            },
+        )
+
+    async def _delete_ephemeral_message(
+        self, chat_id: str, message_id: str, metadata: Dict[str, Any]
+    ) -> bool:
+        """Delete a private message via ``deleteEphemeralMessage``."""
+        identity = self._ephemeral_identity(chat_id, message_id, metadata)
+        if identity is None:
+            # Never fall through to deleteMessage: the ephemeral id would be
+            # read as an ordinary message id and could delete someone else's
+            # message in the group.
+            logger.debug(
+                "[%s] Skipping ephemeral delete without a receiver and message id",
+                self.name,
+            )
+            return False
+        try:
+            await self._bot.do_api_request("deleteEphemeralMessage", api_kwargs=identity)
+            return True
+        except Exception as exc:
+            logger.debug("[%s] Failed to delete ephemeral message: %s", self.name, exc)
+            return False
+
+    def _ephemeral_failure(self, exc: Exception) -> SendResult:
+        """Classify a failed private delivery — always without a public retry.
+
+        ``retryable`` stays False across the board. The gateway's retry layer
+        re-sends through the ordinary path, and a private prompt answered on the
+        ordinary path is the failure this feature exists to prevent. A missed
+        answer is recoverable by asking again; a published one is not.
+        """
+        logger.warning(
+            "[%s] Ephemeral delivery failed (%s) — no public fallback",
+            self.name, exc,
+        )
+        return SendResult(
+            success=False,
+            error=str(exc),
+            retryable=False,
+            error_kind=classify_send_error(exc),
+        )
+
+    @staticmethod
+    def _is_markdown_parse_error(exc: Exception) -> bool:
+        text = str(exc).lower()
+        return "parse" in text or "markdown" in text or "entities" in text
+
+    @staticmethod
+    def _telegram_unknown_field(obj: Any, name: str) -> Any:
+        """Read a Bot API field PTB may or may not model yet.
+
+        PTB 22.6 targets Bot API 9.3, so 10.2 fields arrive in ``api_kwargs``.
+        Prefer a typed attribute when a later PTB grows one — that way the
+        upgrade needs no code change here and the fallback simply goes cold.
+        """
+        value = getattr(obj, name, None)
+        if value is not None:
+            return value
+        api_kwargs = getattr(obj, "api_kwargs", None)
+        if isinstance(api_kwargs, dict):
+            return api_kwargs.get(name)
+        return None
+
+    def _inbound_ephemeral_metadata(
+        self, message: Any, chat_type: str, user: Any
+    ) -> Optional[Dict[str, Any]]:
+        """Return the private-delivery contract for an inbound ephemeral command.
+
+        ``None`` means "treat this as an ordinary message" — the safe answer for
+        anything we cannot fully verify. Marking a turn private commits the
+        whole downstream pipeline to a delivery slot that may not exist; getting
+        that wrong strands the reply. Failing to mark a genuinely private turn is
+        caught later, because the private path never engages and the user is told
+        their message was visible.
+
+        Every condition below is required:
+
+        * the feature is enabled and the command is one the operator configured;
+        * the chat is a group/supergroup — ephemeral messages exist nowhere else,
+          and a DM is already private;
+        * the update actually carries a usable ``ephemeral_message_id``. This is
+          the load-bearing check: an old client sends ``/private secret`` as an
+          ordinary public message, and trusting the command text alone would
+          treat an already-public secret as private;
+        * there is an identified, non-bot sender to deliver to. Telegram cannot
+          deliver an ephemeral message to a bot, and an anonymous admin post has
+          no user to address.
+
+        The receiver is always the authenticated sender. It is never read from
+        message content, so no prompt can redirect a private reply at someone
+        else.
+        """
+        if not getattr(self, "_ephemeral_enabled", False):
+            return None
+        if chat_type != "group":
+            return None
+        if not self._is_ephemeral_command(self._message_command_name(message)):
+            return None
+        if user is None or getattr(user, "is_bot", False):
+            return None
+        receiver_id = getattr(user, "id", None)
+        if receiver_id is None:
+            return None
+
+        raw_id = self._telegram_unknown_field(message, "ephemeral_message_id")
+        try:
+            incoming_id = int(raw_id)
+        except (TypeError, ValueError):
+            return None
+        if incoming_id <= 0:
+            return None
+
+        return {
+            "visibility": "sender",
+            "telegram_ephemeral": True,
+            "telegram_receiver_user_id": int(receiver_id),
+            "telegram_incoming_ephemeral_message_id": incoming_id,
+            # The anchor is only usable for ~15 seconds. Stamp a monotonic
+            # reading at ingest so the gateway can tell how much of that window
+            # is left: message.date has one-second granularity and depends on
+            # our clock agreeing with Telegram's, neither of which is good
+            # enough when the whole budget is 15 seconds.
+            "telegram_ephemeral_anchor_monotonic": time.monotonic(),
+        }
+
+    @staticmethod
+    def _message_command_name(message: Any) -> Optional[str]:
+        """Bare command name from a message's text, or None if it isn't one."""
+        text = getattr(message, "text", None) or ""
+        if not text.startswith("/"):
+            return None
+        word = text.split(maxsplit=1)[0][1:]
+        # Strip the @botname suffix Telegram appends in groups.
+        return word.split("@", 1)[0].lower() or None
+
+    def _build_bot_commands(self, menu_commands, *, group_scope: bool) -> list:
+        """Turn ``(name, description)`` menu pairs into scoped ``BotCommand``s.
+
+        A configured private command carries ``is_ephemeral: True`` in group
+        scopes while the feature is enabled, so Telegram hides the user's
+        invocation from everyone else. Anywhere the flag cannot be carried —
+        DM/default scopes, or the feature switched off — the command loses it.
+
+        What happens next depends on the command:
+
+        * :attr:`EPHEMERAL_ONLY_COMMANDS` are **omitted**. Listing an unflagged
+          ``/private`` would hand the user a command whose name promises
+          privacy and whose arguments arrive as an ordinary public message.
+        * an ordinary command an operator opted into private mode is still
+          listed, just unflagged — it has real public behaviour and dropping it
+          from DMs would break it.
+        """
+        from telegram import BotCommand
+
+        configured = getattr(self, "_ephemeral_commands", frozenset())
+        can_flag = group_scope and getattr(self, "_ephemeral_enabled", False)
+
+        commands = []
+        for name, description in menu_commands:
+            if can_flag and name in configured:
+                commands.append(
+                    BotCommand(name, description, api_kwargs={"is_ephemeral": True})
+                )
+            elif name in self.EPHEMERAL_ONLY_COMMANDS:
+                continue
+            else:
+                commands.append(BotCommand(name, description))
+        return commands
+
+    async def _set_my_commands_for_scope(self, menu_commands, scope, *, group_scope: bool) -> None:
+        """``set_my_commands`` for one scope, degrading privately on rejection.
+
+        PTB 22.6 predates Bot API 10.2, so ``is_ephemeral`` rides along in
+        ``api_kwargs``. Telegram normally ignores unknown fields, but if it ever
+        rejects them the retry re-registers the scope as if the feature were
+        off: private-only commands vanish from the menu instead of appearing
+        unflagged. Losing the menu entry costs discoverability; keeping it
+        unflagged costs the secret.
+        """
+        bot_commands = self._build_bot_commands(menu_commands, group_scope=group_scope)
+        try:
+            await self._bot.set_my_commands(bot_commands, scope=scope)
+            return
+        except Exception as err:
+            configured = getattr(self, "_ephemeral_commands", frozenset())
+            flagged_any = (
+                group_scope
+                and getattr(self, "_ephemeral_enabled", False)
+                and any(name in configured for name, _ in menu_commands)
+            )
+            if not flagged_any:
+                raise
+            logger.warning(
+                "[%s] set_my_commands rejected the ephemeral command flag (%s) — "
+                "retrying with private commands withheld",
+                self.name, err,
+            )
+        await self._bot.set_my_commands(
+            self._build_bot_commands(menu_commands, group_scope=False), scope=scope
+        )
+
+    def _is_ephemeral_command(self, command: Optional[str]) -> bool:
+        """Whether ``command`` should run as a private group interaction.
+
+        Note this only answers "is this command *configured* private". It is
+        never sufficient on its own: the inbound update must also carry a real
+        ``ephemeral_message_id``, otherwise an old client that sent the command
+        publicly would have its arguments treated as private.
+        """
+        if not getattr(self, "_ephemeral_enabled", False):
+            return False
+        if not command:
+            return False
+        name = str(command).strip().lstrip("/").strip().lower()
+        return name in getattr(self, "_ephemeral_commands", frozenset())
 
     def _link_preview_kwargs(self) -> Dict[str, Any]:
         if not getattr(self, "_disable_link_previews", False):
@@ -2794,15 +3418,29 @@ class TelegramAdapter(BasePlatformAdapter):
                 # platforms.telegram.extra.command_menu.
                 max_commands = telegram_menu_max_commands()
                 menu_commands, hidden_count = telegram_menu_commands(max_commands=max_commands)
-                bot_commands = [BotCommand(name, desc) for name, desc in menu_commands]
+                # Operators need to see whether private replies are actually
+                # armed — the failure mode is silent by design. Counts only:
+                # no command names, no user ids, nothing about content.
+                logger.info(
+                    "[%s] Telegram private replies: %s (%d command%s)",
+                    self.name,
+                    "enabled" if self._ephemeral_enabled else "disabled",
+                    len(self._ephemeral_commands) if self._ephemeral_enabled else 0,
+                    "" if self._ephemeral_enabled and len(self._ephemeral_commands) == 1 else "s",
+                )
                 # Register for all scopes independently — Telegram picks the
                 # narrowest matching scope per chat type (forum topics fall
-                # through to AllGroupChats or Default).
+                # through to AllGroupChats or Default).  The command list is
+                # rebuilt per scope: private commands are only advertised (and
+                # only ever flagged ephemeral) in group scopes.
                 for scope_cls in (BotCommandScopeDefault, BotCommandScopeAllPrivateChats, BotCommandScopeAllGroupChats):
                     scope_name = scope_cls.__name__
+                    is_group_scope = scope_cls is BotCommandScopeAllGroupChats
                     try:
-                        await self._bot.set_my_commands(bot_commands, scope=scope_cls())
-                        logger.info("[%s] set_my_commands OK for scope %s (%d cmds)", self.name, scope_name, len(bot_commands))
+                        await self._set_my_commands_for_scope(
+                            menu_commands, scope_cls(), group_scope=is_group_scope,
+                        )
+                        logger.info("[%s] set_my_commands OK for scope %s (%d cmds)", self.name, scope_name, len(menu_commands))
                     except Exception as scope_err:
                         logger.warning("[%s] set_my_commands FAILED for scope %s: %s", self.name, scope_name, scope_err)
                 # Forum topics don't inherit AllGroupChats — Telegram resolves
@@ -2991,7 +3629,14 @@ class TelegramAdapter(BasePlatformAdapter):
         # Skip whitespace-only text to prevent Telegram 400 empty-text errors.
         if not content or not content.strip():
             return SendResult(success=True, message_id=None)
-        
+
+        # Private (Bot API 10.2 ephemeral) delivery branches out here — ahead of
+        # the rich fast-path, the chunker and the whole error-recovery ladder
+        # below, every branch of which can put text into the group. Nothing
+        # after this point may run for a private send.
+        if self._is_ephemeral_metadata(metadata):
+            return await self._send_ephemeral_text(chat_id, content, metadata or {})
+
         try:
             # Bot API 10.1 rich fast-path: send the raw agent markdown via
             # sendRichMessage so tables/task lists/etc. render natively. Falls
@@ -3364,6 +4009,15 @@ class TelegramAdapter(BasePlatformAdapter):
         if not self._bot:
             return SendResult(success=False, error="Not connected")
 
+        # Private (Bot API 10.2) messages live on their own endpoint and are
+        # addressed by (chat, receiver, ephemeral id), not by message_id.
+        # Branch before rich finalize and the overflow split, neither of which
+        # exists for ephemeral messages.
+        if self._is_ephemeral_metadata(metadata):
+            return await self._edit_ephemeral_text(
+                chat_id, message_id, content, metadata or {},
+            )
+
         # Rich finalize (Bot API 10.1): when the completed content has
         # constructs the legacy MarkdownV2 edit degrades (tables → bullet
         # lists, task lists, <details>, block math) and rich is available,
@@ -3733,7 +4387,12 @@ class TelegramAdapter(BasePlatformAdapter):
             continuation_message_ids=tuple(continuation_ids),
         )
 
-    async def delete_message(self, chat_id: str, message_id: str) -> bool:
+    async def delete_message(
+        self,
+        chat_id: str,
+        message_id: str,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> bool:
         """Delete a previously sent Telegram message.
 
         Used by the stream consumer's fresh-final cleanup path (ported
@@ -3742,9 +4401,15 @@ class TelegramAdapter(BasePlatformAdapter):
         Telegram's Bot API ``deleteMessage`` works for bot-posted
         messages in the last 48 hours.  Failures are non-fatal — the
         caller leaves the preview in place and logs at debug level.
+
+        ``metadata`` selects the endpoint: a private (Bot API 10.2) message is
+        addressed by ``(chat, receiver, ephemeral id)`` and is unreachable via
+        ``deleteMessage``, where its id would be read as an ordinary message id.
         """
         if not self._bot:
             return False
+        if self._is_ephemeral_metadata(metadata):
+            return await self._delete_ephemeral_message(chat_id, message_id, metadata or {})
         try:
             await self._bot.delete_message(
                 chat_id=normalize_telegram_chat_id(chat_id),
@@ -5722,7 +6387,17 @@ class TelegramAdapter(BasePlatformAdapter):
             return await self.send_image(chat_id, animation_url, caption, reply_to, metadata=metadata)
 
     async def send_typing(self, chat_id: str, metadata: Optional[Dict[str, Any]] = None) -> None:
-        """Send typing indicator."""
+        """Send typing indicator.
+
+        Suppressed for private turns. ``sendChatAction`` has no
+        ``receiver_user_id``, so "Hermes is typing…" is shown to the entire
+        group — announcing to everyone that someone is having a private
+        exchange, and cluttering the conversation the feature exists to keep
+        clean. The private reply's own placeholder already tells the one person
+        who should know that work is underway.
+        """
+        if self._is_ephemeral_metadata(metadata):
+            return
         if self._bot:
             _is_dm_topic: bool = False
             message_thread_id: Optional[int] = None
@@ -6733,13 +7408,17 @@ class TelegramAdapter(BasePlatformAdapter):
                 chat_id = int(chat.id)
                 if chat_id in self._forum_command_registered:
                     return
-                from telegram import BotCommand, BotCommandScopeChat
+                from telegram import BotCommandScopeChat
                 from hermes_cli.commands import telegram_menu_commands, telegram_menu_max_commands
                 menu_commands, _ = telegram_menu_commands(max_commands=telegram_menu_max_commands())
-                bot_commands = [BotCommand(name, desc) for name, desc in menu_commands]
-                await self._bot.set_my_commands(bot_commands, scope=BotCommandScopeChat(chat_id=chat_id))
+                # A forum topic is a group surface, so it follows the same
+                # policy as AllGroupChats: private commands are advertised here
+                # and nowhere else, always carrying is_ephemeral.
+                await self._set_my_commands_for_scope(
+                    menu_commands, BotCommandScopeChat(chat_id=chat_id), group_scope=True,
+                )
                 self._forum_command_registered.add(chat_id)
-                logger.info("[%s] Lazy-registered %d commands for forum chat %s", self.name, len(bot_commands), chat_id)
+                logger.info("[%s] Lazy-registered %d commands for forum chat %s", self.name, len(menu_commands), chat_id)
             except Exception as e:
                 logger.warning("[%s] Forum command lazy-registration failed: %s", self.name, e)
 
@@ -7631,6 +8310,12 @@ class TelegramAdapter(BasePlatformAdapter):
                             break
                     break
 
+        # Bot API 10.2: did this arrive as an ephemeral command, invisible to
+        # the rest of the group? Resolved before the source is built because it
+        # decides both the session scope and the turn's identity — message_id
+        # is 0 on an ephemeral message and must not be carried anywhere.
+        ephemeral = self._inbound_ephemeral_metadata(message, chat_type, user)
+
         # Build source
         source = self.build_source(
             chat_id=str(chat.id),
@@ -7652,10 +8337,12 @@ class TelegramAdapter(BasePlatformAdapter):
             ),
             thread_id=thread_id_str,
             chat_topic=chat_topic,
-            message_id=str(message.message_id),
+            message_id=None if ephemeral else str(message.message_id),
             is_bot=bool(getattr(user, "is_bot", False)) if user else False,
         )
-        
+        if ephemeral:
+            source.response_visibility = "sender"
+
         # Extract reply context if this message is a reply.
         # Prefer Telegram's native partial quote (message.quote, TextQuote)
         # so a user replying to a single selected substring of a prior
@@ -7706,13 +8393,18 @@ class TelegramAdapter(BasePlatformAdapter):
             message_type=msg_type,
             source=source,
             raw_message=message,
-            message_id=str(message.message_id),
+            # Ephemeral messages report message_id 0 — an identifier for
+            # nothing. Downstream code treats a message id as a reply anchor,
+            # so pass None rather than a value that would both fail to deliver
+            # and signal that the turn had escaped onto the public path.
+            message_id=None if ephemeral else str(message.message_id),
             platform_update_id=update_id,
             reply_to_message_id=reply_to_id,
             reply_to_text=reply_to_text,
             auto_skill=topic_skill,
             channel_prompt=_channel_prompt,
             timestamp=message.date,
+            response_metadata=ephemeral or {},
         )
 
     # ── Message reactions (processing lifecycle) ──────────────────────────

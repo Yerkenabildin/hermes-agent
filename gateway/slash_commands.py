@@ -1995,6 +1995,31 @@ class GatewaySlashCommandsMixin:
             return f"{base}\n(Couldn't draft a contract — running as a free-form goal.)"
         return base
 
+    async def _handle_private_command(self, event: "MessageEvent") -> str:
+        """Refuse a ``/private`` that did not arrive as an ephemeral command.
+
+        The real private path claims ``/private`` earlier — in
+        ``_handle_message``, before slash dispatch — and only when the inbound
+        update actually carried a Bot API 10.2 ``ephemeral_message_id``.
+        Reaching this handler therefore means the prompt was **not** private:
+        an unsupported client, a platform without ephemeral messages, or the
+        feature switched off. In every one of those cases the user's text was
+        already delivered in the clear.
+
+        So: refuse without processing it, and without echoing the argument back
+        into the chat. Quoting it would republish the secret the user was
+        trying to keep, and answering it would add a public reply to a prompt
+        the user believed was private. Say plainly that it was visible, so they
+        can decide what to do about that.
+        """
+        return (
+            "🔒 That wasn't private — your message was visible to everyone here, "
+            "so I didn't process it.\n"
+            "Private prompts need a Telegram group where private replies are "
+            "enabled, plus a client that supports them. Message me directly for "
+            "anything sensitive."
+        )
+
     async def _handle_subgoal_command(self, event: "MessageEvent") -> str:
         """Handle /subgoal for gateway platforms (mirror of CLI handler).
 

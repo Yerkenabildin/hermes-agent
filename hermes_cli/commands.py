@@ -72,6 +72,12 @@ COMMAND_REGISTRY: list[CommandDef] = [
     CommandDef("context", "Persistent Telegram topic context (title, purpose, workdir, skills)", "Session",
                gateway_only=True, args_hint="[set|workdir|skills|clear|help]",
                subcommands=("set", "workdir", "skills", "clear", "help")),
+    # Telegram-only today: answered as a Bot API 10.2 ephemeral message so the
+    # prompt and the reply stay invisible to the rest of the group. Registered
+    # in Telegram's group command menus only while
+    # platforms.telegram.extra.ephemeral is enabled — see TelegramAdapter.
+    CommandDef("private", "Ask the agent privately inside a group", "Session",
+               gateway_only=True, args_hint="<prompt>"),
     CommandDef("clear", "Clear screen and start a new session", "Session",
                cli_only=True),
     CommandDef("redraw", "Force a full UI repaint (recovers from terminal drift)", "Session",
