@@ -15,6 +15,7 @@ import logging
 import os
 import html as _html
 import re
+import time
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Set, Any
 
@@ -1587,6 +1588,12 @@ class TelegramAdapter(BasePlatformAdapter):
             "telegram_ephemeral": True,
             "telegram_receiver_user_id": int(receiver_id),
             "telegram_incoming_ephemeral_message_id": incoming_id,
+            # The anchor is only usable for ~15 seconds. Stamp a monotonic
+            # reading at ingest so the gateway can tell how much of that window
+            # is left: message.date has one-second granularity and depends on
+            # our clock agreeing with Telegram's, neither of which is good
+            # enough when the whole budget is 15 seconds.
+            "telegram_ephemeral_anchor_monotonic": time.monotonic(),
         }
 
     @staticmethod

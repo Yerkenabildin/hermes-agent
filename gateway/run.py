@@ -7892,6 +7892,109 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         await adapter.send(source.chat_id, content, metadata=metadata)
 
+    #: A non-admin bot may only open an ephemeral exchange within 15 seconds of
+    #: the anchoring action (Bot API: "Ephemeral Messages and Commands").
+    PRIVATE_INITIATION_WINDOW_SECONDS = 15.0
+    #: Headroom so the claim isn't racing its own round-trip to Telegram. A
+    #: claim begun at 14s would very likely land after the window shut, and a
+    #: send whose anchor has expired is delivered as an ordinary public message.
+    PRIVATE_INITIATION_SAFETY_MARGIN_SECONDS = 3.0
+
+    async def _claim_private_placeholder(self, event: MessageEvent) -> bool:
+        """Reserve a private message to answer into, before running the agent.
+
+        Returns True when the turn may proceed privately. False means either
+        "not a private turn" (carry on normally) or "private delivery is off the
+        table" — distinguished by the ``telegram_private_refused`` marker, which
+        tells callers to abandon the turn rather than answer it publicly.
+
+        The ordering here is the whole point. Telegram gives a non-admin bot
+        ~15 seconds from the user's command to open a private exchange, and
+        agents routinely think for longer than that. Claiming the slot first and
+        editing it afterwards turns a 15-second budget into an unlimited one,
+        because editEphemeralMessageText has no deadline.
+
+        When the window has already closed we stay silent instead of trying.
+        A send whose anchor expired is not rejected — Telegram delivers it as an
+        ordinary message to the group, which is the one outcome worth avoiding.
+        """
+        metadata = event.response_metadata or {}
+        if not metadata.get("telegram_ephemeral"):
+            return False
+
+        adapter = self.adapters.get(event.source.platform)
+        if adapter is None:
+            return False
+
+        anchor_ts = metadata.get("telegram_ephemeral_anchor_monotonic")
+        if anchor_ts is not None:
+            elapsed = time.monotonic() - float(anchor_ts)
+            budget = (
+                self.PRIVATE_INITIATION_WINDOW_SECONDS
+                - self.PRIVATE_INITIATION_SAFETY_MARGIN_SECONDS
+            )
+            if elapsed > budget:
+                # Nothing can be delivered: privately the anchor is dead, and
+                # publicly is not an option. Log without the prompt.
+                logger.warning(
+                    "Private turn dropped: %.1fs elapsed, past the %.0fs "
+                    "initiation window",
+                    elapsed, self.PRIVATE_INITIATION_WINDOW_SECONDS,
+                )
+                event.response_metadata["telegram_private_refused"] = True
+                return False
+
+        send_metadata = {
+            "telegram_ephemeral": True,
+            "telegram_receiver_user_id": metadata.get("telegram_receiver_user_id"),
+        }
+        anchor = metadata.get("telegram_incoming_ephemeral_message_id")
+        if anchor is not None:
+            send_metadata["telegram_reply_ephemeral_message_id"] = anchor
+        callback_id = metadata.get("telegram_callback_query_id")
+        if callback_id is not None:
+            send_metadata["telegram_callback_query_id"] = callback_id
+
+        prompt = self._strip_private_command(event.text)
+        if not prompt:
+            await adapter.send(
+                event.source.chat_id,
+                "Usage: /private <prompt> — ask me something only you will see.",
+                metadata=send_metadata,
+            )
+            event.response_metadata["telegram_private_refused"] = True
+            return False
+
+        placeholder = getattr(
+            adapter, "_ephemeral_placeholder", "⏳ Working…",
+        )
+        result = await adapter.send(
+            event.source.chat_id, placeholder, metadata=send_metadata,
+        )
+        if not getattr(result, "success", False) or not getattr(result, "message_id", None):
+            # No slot, no answer. Running the agent now would produce a reply
+            # with nowhere private to put it.
+            logger.warning(
+                "Private placeholder could not be claimed (%s) — turn abandoned",
+                getattr(result, "error", None),
+            )
+            event.response_metadata["telegram_private_refused"] = True
+            return False
+
+        event.response_metadata["telegram_ephemeral_message_id"] = result.message_id
+        # Hand the agent the question, not the command that carried it.
+        event.text = prompt
+        return True
+
+    @staticmethod
+    def _strip_private_command(text: str) -> str:
+        """Return the prompt from ``/private[@bot] <prompt>``."""
+        stripped = (text or "").strip()
+        if not stripped.startswith("/"):
+            return stripped
+        parts = stripped.split(maxsplit=1)
+        return parts[1].strip() if len(parts) > 1 else ""
+
     async def _handle_message(self, event: MessageEvent) -> Optional[str]:
         """
         Handle an incoming message from any platform.
@@ -8015,6 +8118,18 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     self.pairing_store._record_rate_limit(platform_name, source.user_id)
             return None
         
+        # Claim the private message slot before anything else can spend the
+        # 15-second initiation window — pending-prompt interception, the busy
+        # branch, slash dispatch and the agent all run after this point, and
+        # any of them can take longer than the window allows. Once the
+        # placeholder exists every later branch has somewhere private to write.
+        if (event.response_metadata or {}).get("telegram_ephemeral"):
+            if not await self._claim_private_placeholder(event):
+                # Private delivery is unavailable and there is no public
+                # fallback by design. The user has already been told privately
+                # where that was possible.
+                return None
+
         # Intercept messages that are responses to a pending /update prompt.
         # The update process (detached) wrote .update_prompt.json; the watcher
         # forwarded it to the user; now the user's reply goes back via

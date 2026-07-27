@@ -121,6 +121,8 @@ class GatewayStreamConsumer:
         on_new_message: Optional[callable] = None,
         on_before_finalize: Optional[Callable[[], Any]] = None,
         initial_reply_to_id: Optional[str] = None,
+        initial_message_id: Optional[str] = None,
+        initial_message_text: str = "",
     ):
         self.adapter = adapter
         self.chat_id = chat_id
@@ -203,6 +205,24 @@ class GatewayStreamConsumer:
         # this response and route through edit-based for graceful degradation.
         self._draft_failures = 0
         self._before_finalize_notified = False
+
+        # Pre-claimed message to stream into. Telegram's private replies must
+        # reserve their message inside a 15-second window, long before the
+        # first token exists, so the gateway sends a placeholder up front and
+        # hands the id over here. Adopting it makes the consumer edit that
+        # message instead of opening a second bubble.
+        #
+        # ``_last_sent_text`` is deliberately left empty even though the
+        # placeholder is on screen. It is furniture, not an answer: recording it
+        # as visible content would make has_delivered_text() claim the
+        # placeholder had already been said, and the gateway's duplicate-send
+        # guard could then suppress a real reply that happened to match it.
+        # The cost of not seeding it is at most one redundant first edit.
+        if initial_message_id:
+            self._message_id = initial_message_id
+            self._message_created_ts = time.monotonic()
+            self._preview_message_ids.add(str(initial_message_id))
+            self._already_sent = True
 
     def _metadata_for_send(
         self,
