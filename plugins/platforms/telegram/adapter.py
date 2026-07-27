@@ -1095,6 +1095,15 @@ class TelegramAdapter(BasePlatformAdapter):
     DEFAULT_EPHEMERAL_COMMANDS = frozenset({"private"})
     DEFAULT_EPHEMERAL_PLACEHOLDER = "⏳ Working…"
 
+    #: Registry commands that exist *only* to be answered privately (the
+    #: ``private`` CommandDef in hermes_cli/commands.py). Unlike an ordinary
+    #: command an operator opted into private mode, these have no meaningful
+    #: public behaviour, so they are dropped from any menu that cannot carry
+    #: ``is_ephemeral`` rather than advertised as ordinary commands. A command
+    #: named /private that answers into the group is precisely the trap this
+    #: feature exists to avoid.
+    EPHEMERAL_ONLY_COMMANDS = frozenset({"private"})
+
     def _load_ephemeral_config(self) -> None:
         """Parse ``platforms.telegram.extra.ephemeral`` into adapter state.
 
@@ -1215,6 +1224,72 @@ class TelegramAdapter(BasePlatformAdapter):
                 continue
             names.add(name)
         return frozenset(names)
+
+    def _build_bot_commands(self, menu_commands, *, group_scope: bool) -> list:
+        """Turn ``(name, description)`` menu pairs into scoped ``BotCommand``s.
+
+        A configured private command carries ``is_ephemeral: True`` in group
+        scopes while the feature is enabled, so Telegram hides the user's
+        invocation from everyone else. Anywhere the flag cannot be carried —
+        DM/default scopes, or the feature switched off — the command loses it.
+
+        What happens next depends on the command:
+
+        * :attr:`EPHEMERAL_ONLY_COMMANDS` are **omitted**. Listing an unflagged
+          ``/private`` would hand the user a command whose name promises
+          privacy and whose arguments arrive as an ordinary public message.
+        * an ordinary command an operator opted into private mode is still
+          listed, just unflagged — it has real public behaviour and dropping it
+          from DMs would break it.
+        """
+        from telegram import BotCommand
+
+        configured = getattr(self, "_ephemeral_commands", frozenset())
+        can_flag = group_scope and getattr(self, "_ephemeral_enabled", False)
+
+        commands = []
+        for name, description in menu_commands:
+            if can_flag and name in configured:
+                commands.append(
+                    BotCommand(name, description, api_kwargs={"is_ephemeral": True})
+                )
+            elif name in self.EPHEMERAL_ONLY_COMMANDS:
+                continue
+            else:
+                commands.append(BotCommand(name, description))
+        return commands
+
+    async def _set_my_commands_for_scope(self, menu_commands, scope, *, group_scope: bool) -> None:
+        """``set_my_commands`` for one scope, degrading privately on rejection.
+
+        PTB 22.6 predates Bot API 10.2, so ``is_ephemeral`` rides along in
+        ``api_kwargs``. Telegram normally ignores unknown fields, but if it ever
+        rejects them the retry re-registers the scope as if the feature were
+        off: private-only commands vanish from the menu instead of appearing
+        unflagged. Losing the menu entry costs discoverability; keeping it
+        unflagged costs the secret.
+        """
+        bot_commands = self._build_bot_commands(menu_commands, group_scope=group_scope)
+        try:
+            await self._bot.set_my_commands(bot_commands, scope=scope)
+            return
+        except Exception as err:
+            configured = getattr(self, "_ephemeral_commands", frozenset())
+            flagged_any = (
+                group_scope
+                and getattr(self, "_ephemeral_enabled", False)
+                and any(name in configured for name, _ in menu_commands)
+            )
+            if not flagged_any:
+                raise
+            logger.warning(
+                "[%s] set_my_commands rejected the ephemeral command flag (%s) — "
+                "retrying with private commands withheld",
+                self.name, err,
+            )
+        await self._bot.set_my_commands(
+            self._build_bot_commands(menu_commands, group_scope=False), scope=scope
+        )
 
     def _is_ephemeral_command(self, command: Optional[str]) -> bool:
         """Whether ``command`` should run as a private group interaction.
@@ -2952,15 +3027,19 @@ class TelegramAdapter(BasePlatformAdapter):
                 # platforms.telegram.extra.command_menu.
                 max_commands = telegram_menu_max_commands()
                 menu_commands, hidden_count = telegram_menu_commands(max_commands=max_commands)
-                bot_commands = [BotCommand(name, desc) for name, desc in menu_commands]
                 # Register for all scopes independently — Telegram picks the
                 # narrowest matching scope per chat type (forum topics fall
-                # through to AllGroupChats or Default).
+                # through to AllGroupChats or Default).  The command list is
+                # rebuilt per scope: private commands are only advertised (and
+                # only ever flagged ephemeral) in group scopes.
                 for scope_cls in (BotCommandScopeDefault, BotCommandScopeAllPrivateChats, BotCommandScopeAllGroupChats):
                     scope_name = scope_cls.__name__
+                    is_group_scope = scope_cls is BotCommandScopeAllGroupChats
                     try:
-                        await self._bot.set_my_commands(bot_commands, scope=scope_cls())
-                        logger.info("[%s] set_my_commands OK for scope %s (%d cmds)", self.name, scope_name, len(bot_commands))
+                        await self._set_my_commands_for_scope(
+                            menu_commands, scope_cls(), group_scope=is_group_scope,
+                        )
+                        logger.info("[%s] set_my_commands OK for scope %s (%d cmds)", self.name, scope_name, len(menu_commands))
                     except Exception as scope_err:
                         logger.warning("[%s] set_my_commands FAILED for scope %s: %s", self.name, scope_name, scope_err)
                 # Forum topics don't inherit AllGroupChats — Telegram resolves
@@ -6891,13 +6970,17 @@ class TelegramAdapter(BasePlatformAdapter):
                 chat_id = int(chat.id)
                 if chat_id in self._forum_command_registered:
                     return
-                from telegram import BotCommand, BotCommandScopeChat
+                from telegram import BotCommandScopeChat
                 from hermes_cli.commands import telegram_menu_commands, telegram_menu_max_commands
                 menu_commands, _ = telegram_menu_commands(max_commands=telegram_menu_max_commands())
-                bot_commands = [BotCommand(name, desc) for name, desc in menu_commands]
-                await self._bot.set_my_commands(bot_commands, scope=BotCommandScopeChat(chat_id=chat_id))
+                # A forum topic is a group surface, so it follows the same
+                # policy as AllGroupChats: private commands are advertised here
+                # and nowhere else, always carrying is_ephemeral.
+                await self._set_my_commands_for_scope(
+                    menu_commands, BotCommandScopeChat(chat_id=chat_id), group_scope=True,
+                )
                 self._forum_command_registered.add(chat_id)
-                logger.info("[%s] Lazy-registered %d commands for forum chat %s", self.name, len(bot_commands), chat_id)
+                logger.info("[%s] Lazy-registered %d commands for forum chat %s", self.name, len(menu_commands), chat_id)
             except Exception as e:
                 logger.warning("[%s] Forum command lazy-registration failed: %s", self.name, e)
 

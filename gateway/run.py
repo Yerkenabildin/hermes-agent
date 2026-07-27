@@ -8985,6 +8985,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             except Exception:
                 return "Failed to prepare MoA turn."
 
+        if canonical == "private":
+            # Only reached when the private path did NOT claim this turn — see
+            # _handle_private_command. Must stay above the fall-through to the
+            # agent: a /private that reaches the agent gets answered publicly.
+            return await self._handle_private_command(event)
+
         if canonical == "subgoal":
             return await self._handle_subgoal_command(event)
 
