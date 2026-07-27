@@ -118,6 +118,13 @@ docs/superpowers/*
 # treat it as a local edit and autostash it on every run (#38529).
 .hermes-bootstrap-complete
 
+# Install-method stamp written next to the code by scripts/install.sh and read
+# back by detect_install_method() (hermes_cli/config.py) to decide which update
+# command applies. Same category as the bootstrap marker above: Hermes-managed
+# runtime state, never a code change — ignore it so it doesn't show up as an
+# untracked file forever and doesn't get autostashed by every `hermes update`.
+.install_method
+
 # Interrupted-update breadcrumb + recovery lock written next to the shared venv
 # by `hermes update` / launch-time self-heal. Runtime state, never a code change
 # — ignore so `git status` stays clean and update's autostash skips them.
