@@ -724,6 +724,21 @@ class SessionEntry:
         )
 
 
+#: Session-key segment that marks a sender-visible (private) lane inside a
+#: shared chat. It exists so a private key can never be produced by any
+#: combination of the ordinary isolation settings — see
+#: :func:`build_session_key`.
+PRIVATE_KEY_MARKER = "private"
+
+
+def session_key_is_private(session_key: Optional[str]) -> bool:
+    """Whether ``session_key`` addresses a sender-visible private lane."""
+    parts = (session_key or "").split(":")
+    if len(parts) >= 2 and parts[-2] == PRIVATE_KEY_MARKER:
+        return True
+    return bool(parts) and parts[-1] == PRIVATE_KEY_MARKER
+
+
 def is_shared_multi_user_session(
     source: SessionSource,
     *,
@@ -734,11 +749,14 @@ def is_shared_multi_user_session(
 
     Mirrors the isolation rules in :func:`build_session_key`:
       - DMs are never shared.
+      - Sender-visible (private) turns are never shared.
       - Threads are shared unless ``thread_sessions_per_user`` is True.
       - Non-thread group/channel sessions are shared unless
         ``group_sessions_per_user`` is True (default: True = isolated).
     """
     if source.chat_type == "dm":
+        return False
+    if source.response_visibility == "sender":
         return False
     if source.thread_id:
         return not thread_sessions_per_user
@@ -842,6 +860,22 @@ def build_session_key(
         key_parts.append(source.chat_id)
     if source.thread_id:
         key_parts.append(source.thread_id)
+
+    # A sender-visible turn (Telegram's ephemeral /private) gets a lane of its
+    # own, marked and terminated here so no later rule can widen it.
+    #
+    # The marker is not decoration. Appending only the participant id would
+    # produce exactly the key `thread_sessions_per_user: true` generates for an
+    # ordinary public message from the same user in the same thread — the two
+    # lanes would silently merge and the private history would surface in the
+    # next public reply. The marker also pins the private key against the
+    # isolation settings, so flipping an operator toggle can't relocate an
+    # existing private conversation.
+    if source.response_visibility == "sender":
+        key_parts.append(PRIVATE_KEY_MARKER)
+        if participant_id:
+            key_parts.append(str(participant_id))
+        return ":".join(key_parts)
 
     # In threads, default to shared sessions (all participants see the same
     # conversation).  Per-user isolation only applies when explicitly enabled
@@ -1093,6 +1127,17 @@ class SessionStore:
             logger.debug("Gateway session DB recovery failed for %s: %s", session_key, exc)
             return None
         if not recovered:
+            return None
+        # The finder's fallback branch matches on the peer tuple alone
+        # (source, user, chat, chat_type, thread) — which a private lane and an
+        # ordinary session in the same topic share exactly. Without this guard a
+        # public turn whose key mapping went missing could recover the private
+        # session and load its history into a reply everyone can read.
+        if session_key_is_private(recovered.get("session_key")) != session_key_is_private(session_key):
+            logger.debug(
+                "Refusing gateway session recovery across the private boundary for %s",
+                session_key,
+            )
             return None
         try:
             self._db.reopen_session(str(recovered["id"]))
