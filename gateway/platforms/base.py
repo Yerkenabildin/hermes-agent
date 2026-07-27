@@ -107,6 +107,21 @@ def _reply_anchor_for_event(event) -> str | None:
     return getattr(event, "message_id", None)
 
 
+def _response_metadata_for_event(event) -> dict | None:
+    """Routing metadata for a reply, including this turn's delivery contract.
+
+    Thread metadata answers "which thread does this belong in". For a turn whose
+    reply is addressed to a single participant that isn't enough: the private
+    delivery ids live on the event, and a send that drops them is delivered to
+    the whole chat. Every adapter-side reply path — busy acknowledgement, error
+    notice, slash-command response, non-streaming final — has to build its
+    metadata here.
+    """
+    metadata = _thread_metadata_for_source(event.source, _reply_anchor_for_event(event)) or {}
+    metadata.update(getattr(event, "response_metadata", None) or {})
+    return metadata or None
+
+
 def should_send_media_as_audio(platform, ext: str, is_voice: bool = False) -> bool:
     """Return True when a media file should use the platform's audio sender.
 
@@ -4288,7 +4303,7 @@ class BasePlatformAdapter(ABC):
         current_guard = self._active_sessions.get(session_key)
         command_guard = asyncio.Event()
         self._active_sessions[session_key] = command_guard
-        thread_meta = _thread_metadata_for_source(event.source, _reply_anchor_for_event(event))
+        thread_meta = _response_metadata_for_event(event)
 
         try:
             response = await self._message_handler(event)
@@ -4409,7 +4424,7 @@ class BasePlatformAdapter(ABC):
                     self.name, cmd, session_key,
                 )
                 try:
-                    _thread_meta = _thread_metadata_for_source(event.source, _reply_anchor_for_event(event))
+                    _thread_meta = _response_metadata_for_event(event)
                     response = await self._message_handler(event)
                     _text, _eph_ttl = self._unwrap_ephemeral(response)
                     if _text:
@@ -4584,7 +4599,7 @@ class BasePlatformAdapter(ABC):
         # Gated per-platform: when typing_indicator=False the refresh loop is
         # never spawned, so no "typing…" / "is thinking…" status is shown.
         # typing_task stays None; _stop_typing_refresh already no-ops on None.
-        _thread_metadata = _thread_metadata_for_source(event.source, _reply_anchor_for_event(event))
+        _thread_metadata = _response_metadata_for_event(event)
         typing_task: Optional[asyncio.Task] = None
         if getattr(self.config, "typing_indicator", True):
             _keep_typing_kwargs: Dict[str, Any] = {"metadata": _thread_metadata}
@@ -4969,7 +4984,7 @@ class BasePlatformAdapter(ABC):
             try:
                 error_type = type(e).__name__
                 error_detail = str(e)[:300] if str(e) else "no details available"
-                _thread_metadata = _thread_metadata_for_source(event.source, _reply_anchor_for_event(event))
+                _thread_metadata = _response_metadata_for_event(event)
                 await self.send(
                     chat_id=event.source.chat_id,
                     content=(

@@ -1326,6 +1326,16 @@ class TelegramAdapter(BasePlatformAdapter):
         The single retry that survives is MarkdownV2 → plain text, because it
         stays on the ephemeral endpoint.
         """
+        # A private turn owns exactly one message. Callers that reach send()
+        # after the placeholder exists — a busy acknowledgement, an error
+        # notice, a non-streaming final answer — are all past the 15-second
+        # window, so there is no second message to open even if we wanted one.
+        # Write into the message the turn already owns.
+        if metadata.get("telegram_ephemeral_message_id") is not None:
+            return await self._edit_ephemeral_text(
+                chat_id, str(metadata["telegram_ephemeral_message_id"]), content, metadata,
+            )
+
         payload = self._ephemeral_send_payload(chat_id, "", metadata)
         if payload is None:
             logger.warning(
@@ -3408,6 +3418,7 @@ class TelegramAdapter(BasePlatformAdapter):
                 # platforms.telegram.extra.command_menu.
                 max_commands = telegram_menu_max_commands()
                 menu_commands, hidden_count = telegram_menu_commands(max_commands=max_commands)
+                _PRIVATE_STARTUP_LOG_PLACEHOLDER = None
                 # Register for all scopes independently — Telegram picks the
                 # narrowest matching scope per chat type (forum topics fall
                 # through to AllGroupChats or Default).  The command list is
