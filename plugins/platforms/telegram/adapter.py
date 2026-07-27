@@ -1225,6 +1225,189 @@ class TelegramAdapter(BasePlatformAdapter):
             names.add(name)
         return frozenset(names)
 
+    #: Appended when a private answer doesn't fit one ephemeral message. There
+    #: is no safe continuation: a second send needs a fresh anchor, and the
+    #: 15-second window closed long before a long answer finished generating.
+    EPHEMERAL_TRUNCATION_NOTICE = (
+        "\n\n[Truncated — this is a private group reply and can't be continued "
+        "here. Message me directly for the full answer.]"
+    )
+
+    @staticmethod
+    def _is_ephemeral_metadata(metadata: Optional[Dict[str, Any]]) -> bool:
+        """Whether this send must go out as a private (ephemeral) message.
+
+        Keyed off an explicit flag rather than the presence of a receiver id, so
+        metadata that merely *mentions* a user can never route a public reply
+        into the private path — or, far worse, the reverse.
+        """
+        return bool(metadata) and metadata.get("telegram_ephemeral") is True
+
+    def _ephemeral_send_payload(
+        self, chat_id: str, text: str, metadata: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Build the sendMessage payload, or None when it can't be private.
+
+        A non-admin bot may only initiate an ephemeral message within 15 seconds
+        of an eligible action, and only with an anchor: the ``callback_query_id``
+        of a callback it received, or the ``ephemeral_message_id`` of an inbound
+        ephemeral message. Without a receiver or an anchor there is no private
+        delivery to attempt — and the caller must not "try anyway", because
+        Telegram would deliver an ordinary public message instead.
+        """
+        receiver_id = metadata.get("telegram_receiver_user_id")
+        callback_query_id = metadata.get("telegram_callback_query_id")
+        reply_anchor = metadata.get("telegram_reply_ephemeral_message_id")
+        if receiver_id is None or (callback_query_id is None and reply_anchor is None):
+            return None
+        try:
+            payload: Dict[str, Any] = {
+                "chat_id": normalize_telegram_chat_id(chat_id),
+                "receiver_user_id": int(receiver_id),
+                "text": text,
+            }
+            if callback_query_id is not None:
+                payload["callback_query_id"] = str(callback_query_id)
+            else:
+                payload["reply_parameters"] = {"ephemeral_message_id": int(reply_anchor)}
+        except (TypeError, ValueError):
+            return None
+        if getattr(self, "_disable_link_previews", False):
+            payload["link_preview_options"] = {"is_disabled": True}
+        return payload
+
+    def _fit_ephemeral_text(self, text: str) -> str:
+        """Bound text to one message, truncating deterministically if needed.
+
+        The ordinary send path splits an overlong reply across several messages.
+        That is not available here — each extra message would need its own
+        anchor inside a window that has already closed — so the answer is cut
+        and the user is told, rather than silently clipped or leaked into a
+        public continuation.
+        """
+        if utf16_len(text) <= self.MAX_MESSAGE_LENGTH:
+            return text
+        budget = self.MAX_MESSAGE_LENGTH - utf16_len(self.EPHEMERAL_TRUNCATION_NOTICE)
+        head = text[:budget]
+        # Astral characters cost two UTF-16 units, so a codepoint slice can
+        # still overshoot the wire limit.
+        while head and utf16_len(head) > budget:
+            head = head[:-1]
+        return head.rstrip() + self.EPHEMERAL_TRUNCATION_NOTICE
+
+    @staticmethod
+    def _ephemeral_id_from_response(response: Any) -> Optional[int]:
+        """Pull ephemeral_message_id out of a raw sendMessage result.
+
+        The response's ``message_id`` is 0 for ephemeral messages; the ephemeral
+        id is the only handle for editing or deleting it later.
+        """
+        if isinstance(response, dict):
+            value = response.get("ephemeral_message_id")
+            if value is None:
+                value = (response.get("result") or {}).get("ephemeral_message_id")
+        else:
+            value = getattr(response, "ephemeral_message_id", None)
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            return None
+        return value or None
+
+    async def _send_ephemeral_text(
+        self, chat_id: str, content: str, metadata: Dict[str, Any]
+    ) -> SendResult:
+        """Send one private message, or fail. Never anything in between.
+
+        Deliberately does *not* mirror the ordinary send path's recovery ladder.
+        Thread-fallback, chunking and a plain public resend all exist to get a
+        message delivered somehow; here "somehow" means in front of the group.
+        The single retry that survives is MarkdownV2 → plain text, because it
+        stays on the ephemeral endpoint.
+        """
+        payload = self._ephemeral_send_payload(chat_id, "", metadata)
+        if payload is None:
+            logger.warning(
+                "[%s] Refusing ephemeral send without a receiver and anchor "
+                "(no public fallback)", self.name,
+            )
+            return SendResult(
+                success=False,
+                error="ephemeral_delivery_unavailable",
+                retryable=False,
+                error_kind="permission",
+            )
+
+        formatted = self._fit_ephemeral_text(self.format_message(content))
+        payload["text"] = formatted
+        payload["parse_mode"] = ParseMode.MARKDOWN_V2
+
+        try:
+            response = await self._bot.do_api_request("sendMessage", api_kwargs=payload)
+        except Exception as exc:
+            if self._is_markdown_parse_error(exc):
+                logger.warning(
+                    "[%s] MarkdownV2 parse failed on ephemeral send, retrying as "
+                    "plain text: %s", self.name, exc,
+                )
+                payload["text"] = self._fit_ephemeral_text(_strip_mdv2(formatted))
+                payload["parse_mode"] = None
+                try:
+                    response = await self._bot.do_api_request("sendMessage", api_kwargs=payload)
+                except Exception as plain_exc:
+                    return self._ephemeral_failure(plain_exc)
+            else:
+                return self._ephemeral_failure(exc)
+
+        ephemeral_id = self._ephemeral_id_from_response(response)
+        if ephemeral_id is None:
+            # Telegram accepted something, but not an ephemeral message we can
+            # address again. Report failure rather than let a caller believe it
+            # holds a placeholder it can edit.
+            logger.warning(
+                "[%s] Ephemeral send returned no ephemeral_message_id", self.name,
+            )
+            return SendResult(
+                success=False,
+                error="ephemeral_id_missing",
+                retryable=False,
+                error_kind="unknown",
+            )
+
+        return SendResult(
+            success=True,
+            message_id=str(ephemeral_id),
+            raw_response={
+                "telegram_ephemeral": True,
+                "receiver_user_id": str(payload["receiver_user_id"]),
+                "ephemeral_message_id": str(ephemeral_id),
+            },
+        )
+
+    def _ephemeral_failure(self, exc: Exception) -> SendResult:
+        """Classify a failed private delivery — always without a public retry.
+
+        ``retryable`` stays False across the board. The gateway's retry layer
+        re-sends through the ordinary path, and a private prompt answered on the
+        ordinary path is the failure this feature exists to prevent. A missed
+        answer is recoverable by asking again; a published one is not.
+        """
+        logger.warning(
+            "[%s] Ephemeral delivery failed (%s) — no public fallback",
+            self.name, exc,
+        )
+        return SendResult(
+            success=False,
+            error=str(exc),
+            retryable=False,
+            error_kind=classify_send_error(exc),
+        )
+
+    @staticmethod
+    def _is_markdown_parse_error(exc: Exception) -> bool:
+        text = str(exc).lower()
+        return "parse" in text or "markdown" in text or "entities" in text
+
     @staticmethod
     def _telegram_unknown_field(obj: Any, name: str) -> Any:
         """Read a Bot API field PTB may or may not model yet.
@@ -3310,7 +3493,14 @@ class TelegramAdapter(BasePlatformAdapter):
         # Skip whitespace-only text to prevent Telegram 400 empty-text errors.
         if not content or not content.strip():
             return SendResult(success=True, message_id=None)
-        
+
+        # Private (Bot API 10.2 ephemeral) delivery branches out here — ahead of
+        # the rich fast-path, the chunker and the whole error-recovery ladder
+        # below, every branch of which can put text into the group. Nothing
+        # after this point may run for a private send.
+        if self._is_ephemeral_metadata(metadata):
+            return await self._send_ephemeral_text(chat_id, content, metadata or {})
+
         try:
             # Bot API 10.1 rich fast-path: send the raw agent markdown via
             # sendRichMessage so tables/task lists/etc. render natively. Falls
