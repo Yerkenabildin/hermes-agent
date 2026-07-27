@@ -1225,6 +1225,88 @@ class TelegramAdapter(BasePlatformAdapter):
             names.add(name)
         return frozenset(names)
 
+    @staticmethod
+    def _telegram_unknown_field(obj: Any, name: str) -> Any:
+        """Read a Bot API field PTB may or may not model yet.
+
+        PTB 22.6 targets Bot API 9.3, so 10.2 fields arrive in ``api_kwargs``.
+        Prefer a typed attribute when a later PTB grows one — that way the
+        upgrade needs no code change here and the fallback simply goes cold.
+        """
+        value = getattr(obj, name, None)
+        if value is not None:
+            return value
+        api_kwargs = getattr(obj, "api_kwargs", None)
+        if isinstance(api_kwargs, dict):
+            return api_kwargs.get(name)
+        return None
+
+    def _inbound_ephemeral_metadata(
+        self, message: Any, chat_type: str, user: Any
+    ) -> Optional[Dict[str, Any]]:
+        """Return the private-delivery contract for an inbound ephemeral command.
+
+        ``None`` means "treat this as an ordinary message" — the safe answer for
+        anything we cannot fully verify. Marking a turn private commits the
+        whole downstream pipeline to a delivery slot that may not exist; getting
+        that wrong strands the reply. Failing to mark a genuinely private turn is
+        caught later, because the private path never engages and the user is told
+        their message was visible.
+
+        Every condition below is required:
+
+        * the feature is enabled and the command is one the operator configured;
+        * the chat is a group/supergroup — ephemeral messages exist nowhere else,
+          and a DM is already private;
+        * the update actually carries a usable ``ephemeral_message_id``. This is
+          the load-bearing check: an old client sends ``/private secret`` as an
+          ordinary public message, and trusting the command text alone would
+          treat an already-public secret as private;
+        * there is an identified, non-bot sender to deliver to. Telegram cannot
+          deliver an ephemeral message to a bot, and an anonymous admin post has
+          no user to address.
+
+        The receiver is always the authenticated sender. It is never read from
+        message content, so no prompt can redirect a private reply at someone
+        else.
+        """
+        if not getattr(self, "_ephemeral_enabled", False):
+            return None
+        if chat_type != "group":
+            return None
+        if not self._is_ephemeral_command(self._message_command_name(message)):
+            return None
+        if user is None or getattr(user, "is_bot", False):
+            return None
+        receiver_id = getattr(user, "id", None)
+        if receiver_id is None:
+            return None
+
+        raw_id = self._telegram_unknown_field(message, "ephemeral_message_id")
+        try:
+            incoming_id = int(raw_id)
+        except (TypeError, ValueError):
+            return None
+        if incoming_id <= 0:
+            return None
+
+        return {
+            "visibility": "sender",
+            "telegram_ephemeral": True,
+            "telegram_receiver_user_id": int(receiver_id),
+            "telegram_incoming_ephemeral_message_id": incoming_id,
+        }
+
+    @staticmethod
+    def _message_command_name(message: Any) -> Optional[str]:
+        """Bare command name from a message's text, or None if it isn't one."""
+        text = getattr(message, "text", None) or ""
+        if not text.startswith("/"):
+            return None
+        word = text.split(maxsplit=1)[0][1:]
+        # Strip the @botname suffix Telegram appends in groups.
+        return word.split("@", 1)[0].lower() or None
+
     def _build_bot_commands(self, menu_commands, *, group_scope: bool) -> list:
         """Turn ``(name, description)`` menu pairs into scoped ``BotCommand``s.
 
@@ -7872,6 +7954,12 @@ class TelegramAdapter(BasePlatformAdapter):
                             break
                     break
 
+        # Bot API 10.2: did this arrive as an ephemeral command, invisible to
+        # the rest of the group? Resolved before the source is built because it
+        # decides both the session scope and the turn's identity — message_id
+        # is 0 on an ephemeral message and must not be carried anywhere.
+        ephemeral = self._inbound_ephemeral_metadata(message, chat_type, user)
+
         # Build source
         source = self.build_source(
             chat_id=str(chat.id),
@@ -7893,10 +7981,12 @@ class TelegramAdapter(BasePlatformAdapter):
             ),
             thread_id=thread_id_str,
             chat_topic=chat_topic,
-            message_id=str(message.message_id),
+            message_id=None if ephemeral else str(message.message_id),
             is_bot=bool(getattr(user, "is_bot", False)) if user else False,
         )
-        
+        if ephemeral:
+            source.response_visibility = "sender"
+
         # Extract reply context if this message is a reply.
         # Prefer Telegram's native partial quote (message.quote, TextQuote)
         # so a user replying to a single selected substring of a prior
@@ -7947,13 +8037,18 @@ class TelegramAdapter(BasePlatformAdapter):
             message_type=msg_type,
             source=source,
             raw_message=message,
-            message_id=str(message.message_id),
+            # Ephemeral messages report message_id 0 — an identifier for
+            # nothing. Downstream code treats a message id as a reply anchor,
+            # so pass None rather than a value that would both fail to deliver
+            # and signal that the turn had escaped onto the public path.
+            message_id=None if ephemeral else str(message.message_id),
             platform_update_id=update_id,
             reply_to_message_id=reply_to_id,
             reply_to_text=reply_to_text,
             auto_skill=topic_skill,
             channel_prompt=_channel_prompt,
             timestamp=message.date,
+            response_metadata=ephemeral or {},
         )
 
     # ── Message reactions (processing lifecycle) ──────────────────────────

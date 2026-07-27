@@ -127,6 +127,16 @@ class SessionSource:
     # namespacing and the per-turn config/credential scope.
     profile: Optional[str] = None
 
+    # Who the response for this turn is addressed to, independent of platform.
+    #   "chat"   — everyone in the chat/thread sees it (the default)
+    #   "sender" — only the participant who sent the message sees it
+    # Set by adapters that negotiate a private reply inside a shared chat
+    # (Telegram Bot API 10.2 ephemeral messages). Unlike the delivery ids in
+    # MessageEvent.response_metadata this IS persisted: it selects the session
+    # key, so a resumed private conversation has to reach the same isolated
+    # lane rather than falling back into the shared chat history.
+    response_visibility: str = "chat"
+
     # Internal, wire-INVISIBLE trust signal: True when this event was delivered
     # to the gateway over the per-instance-authenticated relay WebSocket (the
     # Team Gateway connector). The connector authenticates the gateway's socket
@@ -200,6 +210,11 @@ class SessionSource:
             d["message_id"] = self.message_id
         if self.profile:
             d["profile"] = self.profile
+        # Only emitted when non-default: a private lane must round-trip so the
+        # resumed session resolves to the same isolated key, but ordinary
+        # sources keep their existing wire shape byte-for-byte.
+        if self.response_visibility and self.response_visibility != "chat":
+            d["response_visibility"] = self.response_visibility
         return d
 
     @classmethod
@@ -221,6 +236,7 @@ class SessionSource:
             parent_chat_id=data.get("parent_chat_id"),
             message_id=data.get("message_id"),
             profile=data.get("profile"),
+            response_visibility=data.get("response_visibility", "chat"),
         )
     
 

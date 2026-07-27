@@ -1691,6 +1691,18 @@ class MessageEvent:
     # completion notifications) that must bypass user authorization checks.
     internal: bool = False
 
+    # Transient, platform-specific delivery instructions for *this turn's*
+    # response — e.g. Telegram Bot API 10.2 ephemeral routing
+    # (``telegram_ephemeral``, ``telegram_receiver_user_id``,
+    # ``telegram_incoming_ephemeral_message_id``).
+    #
+    # Deliberately not persisted: these identify a live delivery slot, not the
+    # conversation. Ephemeral message ids are reused after a message expires,
+    # so a stale one written into a transcript would later address someone
+    # else's message. Session-scope decisions that DO need to survive a restart
+    # belong on SessionSource.response_visibility instead.
+    response_metadata: Dict[str, Any] = field(default_factory=dict)
+
     # Timestamps
     timestamp: datetime = field(default_factory=datetime.now)
     
