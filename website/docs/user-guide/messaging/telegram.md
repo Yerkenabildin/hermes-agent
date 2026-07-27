@@ -943,6 +943,48 @@ To find a topic's `thread_id`, open the topic in Telegram Web or Desktop and loo
 - **Bot API 9.4 (Feb 2026):** Private Chat Topics — bots can create forum topics in 1-on-1 DM chats via `createForumTopic`. Hermes uses this for two distinct features: operator-curated [Private Chat Topics](#private-chat-topics-bot-api-94) (config-driven, fixed topic list) and user-driven [Multi-session DM mode](#multi-session-dm-mode-topic) (activated by `/topic`, unlimited user-created topics).
 - **Privacy policy:** Telegram now requires bots to have a privacy policy. Set one via BotFather with `/setprivacy_policy`, or Telegram may auto-generate a placeholder. This is particularly important if your bot is public-facing.
 - **Bot API 9.5 (Mar 2026): Native streaming via `sendMessageDraft`.** Hermes supports Telegram's native streaming-draft API as an opt-in transport for private chats. The default remains the legacy `editMessageText` path because draft previews can visibly collapse and re-render on some Telegram clients.
+- **Bot API 10.2 (Jul 2026): Ephemeral messages.** A bot can answer inside a group so that only one participant sees the reply, and can register commands whose *invocation* is invisible to everyone else. Hermes exposes this as [`/private`](#private-replies-in-groups-bot-api-102), opt-in per platform config.
+
+## Private replies in groups (Bot API 10.2)
+
+`/private <prompt>` asks the agent a question inside a group or forum topic and returns the answer where only you and the bot can see it. Your command is invisible to the other members too — Telegram hides it once the command is registered as ephemeral.
+
+Requires Bot API 10.2 on Telegram's side and a Telegram client that supports ephemeral messages. Off by default:
+
+```yaml
+platforms:
+  telegram:
+    extra:
+      ephemeral:
+        enabled: true
+        commands: [private]        # which commands run privately
+        placeholder: "⏳ Working…"  # shown while the agent thinks
+        stream_updates: true       # progressively edit the reply
+```
+
+### What to expect
+
+- **A separate conversation.** Your private turns get their own session, isolated from the shared topic history and from every other member's private lane. Nothing you ask privately appears in the group's conversation, and the agent's answer to you never becomes context for a public reply.
+- **One message per turn.** Telegram gives a non-admin bot ~15 seconds from your command to open a private exchange, so Hermes claims the reply message immediately and then edits it as the agent works. A turn that runs for twenty minutes is fine; what matters is that the message was claimed at the start.
+- **No follow-up replies.** Telegram requires a reply to an ephemeral message to itself be ephemeral *and* to happen within 15 seconds, so replying to the bot's private answer won't work. Send a new `/private` instead — the session continues, so context is preserved.
+- **Text only, up to 4096 characters** in this release. A longer answer is truncated with a note rather than continued, because a continuation message would need an anchor the window no longer provides. Media, buttons, approvals and clarify prompts are not yet available privately.
+- **Delivery isn't guaranteed.** Telegram documents ephemeral messages as best-effort: they may not arrive if you're offline, and they can disappear when the app restarts.
+
+### When it can't be private, nothing is sent
+
+Hermes never falls back to a public message. If the private path is unavailable — an unsupported client, an expired window, a failed edit, a Bot API error — the answer is dropped and the failure is logged. Asking again is cheap; an answer published to the group cannot be taken back.
+
+Two cases you may see directly:
+
+- **`/private` on a client that doesn't support ephemeral commands.** Your message arrives as an ordinary public one. Hermes refuses it without processing or quoting it, and tells you it was visible — the prompt never reaches the agent.
+- **`/private` in a DM.** There is nothing to hide from, so it isn't registered there.
+
+### Operator notes
+
+- Enable this only after checking your users' clients. Until the flag is registered and honoured, `/private` simply won't appear in the group command menu.
+- If Telegram ever rejects the `is_ephemeral` flag, Hermes re-registers the group menu *without* `/private` rather than leaving a command that looks private and isn't.
+- Nothing about a private turn is logged at info level — not the prompt, not the answer, not the target user id.
+- Bot admin rights are not required for this release. They would allow unanchored and multi-message private replies, which is where the 4096-character limit could later be lifted.
 
 ### Streaming transport (`gateway.streaming.transport`)
 

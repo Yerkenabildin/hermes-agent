@@ -3418,7 +3418,16 @@ class TelegramAdapter(BasePlatformAdapter):
                 # platforms.telegram.extra.command_menu.
                 max_commands = telegram_menu_max_commands()
                 menu_commands, hidden_count = telegram_menu_commands(max_commands=max_commands)
-                _PRIVATE_STARTUP_LOG_PLACEHOLDER = None
+                # Operators need to see whether private replies are actually
+                # armed — the failure mode is silent by design. Counts only:
+                # no command names, no user ids, nothing about content.
+                logger.info(
+                    "[%s] Telegram private replies: %s (%d command%s)",
+                    self.name,
+                    "enabled" if self._ephemeral_enabled else "disabled",
+                    len(self._ephemeral_commands) if self._ephemeral_enabled else 0,
+                    "" if self._ephemeral_enabled and len(self._ephemeral_commands) == 1 else "s",
+                )
                 # Register for all scopes independently — Telegram picks the
                 # narrowest matching scope per chat type (forum topics fall
                 # through to AllGroupChats or Default).  The command list is
