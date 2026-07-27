@@ -10539,6 +10539,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 event_message_id=self._reply_anchor_for_event(event),
                 channel_prompt=event.channel_prompt,
                 moa_config=getattr(event, "_moa_config", None),
+                # This turn's delivery contract (e.g. the private message a
+                # Telegram /private turn already claimed). Passed explicitly
+                # rather than read off the event downstream: the agent-run
+                # layer never sees the event, and a stream that loses these ids
+                # falls back to an ordinary message in the chat.
+                response_metadata=getattr(event, "response_metadata", None) or None,
                 persist_user_message=persist_user_message,
                 persist_user_timestamp=persist_user_timestamp,
             )
@@ -15194,6 +15200,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         session_key: str = None,
         run_generation: Optional[int] = None,
         event_message_id: Optional[str] = None,
+        response_metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Forward the message to a remote Hermes API server instead of
         running a local AIAgent.
@@ -15289,10 +15296,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             else bool(_plat_streaming)
         )
 
-        # _response_metadata_for_event, not _thread_metadata_for_source: a
-        # private turn's delivery ids live on the event, and a stream that
-        # loses them streams into the group.
-        _thread_metadata: Optional[Dict[str, Any]] = self._response_metadata_for_event(event, event_message_id)
+        # Merge the turn's delivery contract over the thread routing: a private
+        # turn's ids arrive as response_metadata, and a stream that loses them
+        # streams into the group.
+        _thread_metadata: Optional[Dict[str, Any]] = {
+            **(self._thread_metadata_for_source(source, event_message_id) or {}),
+            **(response_metadata or {}),
+        } or None
 
         if _streaming_enabled:
             try:
@@ -15339,9 +15349,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         initial_reply_to_id=event_message_id,
                         # Private turns already claimed a message inside
                         # Telegram's 15-second window; stream into it.
-                        initial_message_id=(
-                            getattr(event, "response_metadata", None) or {}
-                        ).get("telegram_ephemeral_message_id"),
+                        initial_message_id=(response_metadata or {}).get(
+                            "telegram_ephemeral_message_id"
+                        ),
                     )
             except Exception as _sc_err:
                 logger.debug("Proxy: could not set up stream consumer: %s", _sc_err)
@@ -15501,6 +15511,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         moa_config: Optional[dict] = None,
         persist_user_message: Optional[str] = None,
         persist_user_timestamp: Optional[float] = None,
+        response_metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Profile-scoping wrapper around the agent run.
 
@@ -15519,6 +15530,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 channel_prompt=channel_prompt, moa_config=moa_config,
                 persist_user_message=persist_user_message,
                 persist_user_timestamp=persist_user_timestamp,
+                response_metadata=response_metadata,
             )
 
         profile_home = self._resolve_profile_home_for_source(source)
@@ -15530,6 +15542,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 channel_prompt=channel_prompt, moa_config=moa_config,
                 persist_user_message=persist_user_message,
                 persist_user_timestamp=persist_user_timestamp,
+                response_metadata=response_metadata,
             )
 
     def _resolve_profile_home_for_source(self, source: SessionSource) -> "Path":
@@ -15562,6 +15575,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         moa_config: Optional[dict] = None,
         persist_user_message: Optional[str] = None,
         persist_user_timestamp: Optional[float] = None,
+        response_metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Run the agent with the given message and context.
@@ -15586,6 +15600,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 session_key=session_key,
                 run_generation=run_generation,
                 event_message_id=event_message_id,
+                response_metadata=response_metadata,
             )
 
         from run_agent import AIAgent
@@ -16386,11 +16401,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # whether or not there is any thread routing to carry it: without it the
         # consumer's edits resolve to the ordinary endpoint and the reply
         # becomes visible to the chat.
-        _private_delivery_metadata = getattr(event, "response_metadata", None) or {}
-        if _private_delivery_metadata:
+        if response_metadata:
             _status_thread_metadata = {
                 **(_status_thread_metadata or {}),
-                **_private_delivery_metadata,
+                **response_metadata,
             }
 
         def _status_callback_sync(event_type: str, message: str) -> None:
@@ -16575,9 +16589,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             initial_reply_to_id=event_message_id,
                             # Private turns already claimed a message inside
                             # Telegram's 15-second window; stream into it.
-                            initial_message_id=(
-                                getattr(event, "response_metadata", None) or {}
-                            ).get("telegram_ephemeral_message_id"),
+                            initial_message_id=(response_metadata or {}).get(
+                                "telegram_ephemeral_message_id"
+                            ),
                         )
                         if _want_stream_deltas:
                             def _stream_delta_cb(text: str) -> None:
@@ -18182,6 +18196,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 next_message = pending
                 next_message_id = None
                 next_channel_prompt = None
+                next_response_metadata = None
                 if pending_event is not None:
                     next_source = getattr(pending_event, "source", None) or source
                     if self._is_goal_continuation_event(pending_event) and not self._goal_still_active_for_session(session_id):
@@ -18199,6 +18214,19 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         return result
                     next_message_id = self._reply_anchor_for_event(pending_event)
                     next_channel_prompt = getattr(pending_event, "channel_prompt", None)
+                    next_response_metadata = getattr(pending_event, "response_metadata", None) or None
+
+                # A follow-up carries its OWN delivery slot, never the finished
+                # turn's: that placeholder has been finalized and its ephemeral
+                # id may already have been recycled for someone else's message.
+                # If the session is private and the follow-up has no slot of its
+                # own, there is nowhere private to answer — so don't answer.
+                if getattr(next_source, "response_visibility", "chat") == "sender" and not next_response_metadata:
+                    logger.info(
+                        "Skipping follow-up turn in a private session: no private "
+                        "delivery slot for it"
+                    )
+                    return result
 
                 # Restart typing indicator so the user sees activity while
                 # the follow-up turn runs.  The outer _process_message_background
@@ -18224,6 +18252,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     _interrupt_depth=_interrupt_depth + 1,
                     event_message_id=next_message_id,
                     channel_prompt=next_channel_prompt,
+                    response_metadata=next_response_metadata,
                 )
                 return _preserve_queued_followup_history_offset(result, followup_result)
         finally:

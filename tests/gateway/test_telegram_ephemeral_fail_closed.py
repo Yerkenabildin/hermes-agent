@@ -210,3 +210,18 @@ async def test_typing_indicator_still_works_for_ordinary_turns():
     await adapter.send_typing(CHAT_ID, metadata={"thread_id": "42"})
 
     adapter._bot.send_chat_action.assert_awaited()
+
+
+def test_agent_run_takes_the_delivery_contract_as_an_argument():
+    """The agent-run layer never sees the event, so the ids must be passed.
+
+    Reading them off an event downstream is not an option — _run_agent_inner
+    and the proxy runner take a source, not an event — and a stream that loses
+    them falls back to an ordinary message in the chat.
+    """
+    import inspect
+    from gateway.run import GatewayRunner
+
+    for name in ("_run_agent", "_run_agent_inner", "_run_agent_via_proxy"):
+        params = inspect.signature(getattr(GatewayRunner, name)).parameters
+        assert "response_metadata" in params, name
